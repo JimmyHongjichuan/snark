@@ -21,7 +21,7 @@ MSG_POSITION = (300, 500)
 
 def init_game():
     pygame.init()
-    pygame.disp lay.set_caption("snake 贪吃蛇")
+    pygame.display.set_caption("snake 贪吃蛇")
     pygame.time.set_timer(UPDATE, 500)
     pygame.time.set_timer(Food, 3000)
 
@@ -100,7 +100,6 @@ def update():
 def check_win():
     length = len(game.snake.body)
     cell_diameter = CELL_RADIUS * 2
-    max_cell_x = SCREEN_SIZE[0] // cell_diameter
     max_cell_y = SCREEN_SIZE[1] // cell_diameter
     if length == 15:  # max_cell_x * max_cell_y:
         game.running = False
