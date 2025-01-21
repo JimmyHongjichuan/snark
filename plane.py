@@ -12,7 +12,7 @@ bgImg = pygame.image.load("bg.png")
 playerImg = pygame.image.load("player.png")
 playerX = 400
 playerY = 500
-playerStep = 2
+playerStep = 10
 number_of_enemies = 6
 
 score = 0
@@ -56,7 +56,7 @@ class Bullet:
         self.img = pygame.image.load("bullet.png")
         self.x = playerX + 8
         self.y = playerY + 10
-        self.step = 1
+        self.step = 2
 
     def hit(self):
         global score

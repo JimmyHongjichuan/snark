@@ -21,7 +21,7 @@ MSG_POSITION = (300, 500)
 
 def init_game():
     pygame.init()
-    pygame.display.set_caption("snake 贪吃蛇")
+    pygame.disp lay.set_caption("snake 贪吃蛇")
     pygame.time.set_timer(UPDATE, 500)
     pygame.time.set_timer(Food, 3000)
 
