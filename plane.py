@@ -8,7 +8,10 @@ from functools import lru_cache
 
 
 pygame.init()
-screen = pygame.display.set_mode((1920, 1080))
+fullscreen = False
+display_surface = pygame.display.set_mode((1920, 1080), pygame.SCALED)
+# Keep the drawing canvas independent of display mode changes.
+screen = pygame.Surface((1920, 1080)).convert()
 pygame.display.set_caption("无敌飞机✈")
 icon = pygame.image.load("ufo.png")
 pygame.display.set_icon(icon)
@@ -54,6 +57,7 @@ completed_levels = set()
 hard_completed_levels = set()
 difficulty = "easy"
 selected_level = None
+resume_prompt = False
 saved_run = None
 coins = 0
 upgrades = {"health": 0, "damage": 0, "speed": 0}
@@ -242,8 +246,7 @@ def draw_button(rect, label, color=BLUE):
 
 
 def show_settings():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((0, 0, 0, 190))
+    overlay = overlay_surface((0, 0, 0, 190))
     screen.blit(overlay, (0, 0))
     pygame.draw.rect(screen, (13, 23, 38), settings_panel, border_radius=20)
     pygame.draw.rect(screen, BLUE, settings_panel, width=2, border_radius=20)
@@ -262,6 +265,8 @@ def show_settings():
         draw_button(settings_control(row, True), "+" if row != 2 else "开")
     draw_button(settings_action(0), "继续游戏", GREEN if not on_main_screen or saved_run else GRAY)
     draw_button(settings_action(3), "重新开始", RED)
+    draw_ui_text("F11 / Alt+Enter 切换全屏", label_font, (190, 208, 226),
+                 (settings_panel.centerx, settings_panel.bottom - 35), centered=True)
     draw_button(settings_action(1), "关卡选择")
     draw_button(settings_action(2), "退出游戏", RED)
 
@@ -303,17 +308,40 @@ def handle_settings_event(event):
             running = False
 
 
+@lru_cache(maxsize=8)
+def overlay_surface(color):
+    surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    surface.fill(color)
+    return surface.convert_alpha()
+
+
+@lru_cache(maxsize=2)
+def shaded_background(brightness):
+    image = background_strip.copy()
+    if brightness < 100:
+        value = round(255 * brightness / 100)
+        image.fill((value, value, value), special_flags=pygame.BLEND_RGB_MULT)
+    return image
+
+
 def draw_background():
-    if on_main_screen:
-        screen.blit(bgImg, (0, 0))
-    else:
-        offset = int(game_ticks() * 0.045) % background_strip.get_height()
-        screen.blit(background_strip, (0, offset))
-        screen.blit(background_strip, (0, offset - background_strip.get_height()))
-    if background_brightness < 100:
-        shade = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-        shade.fill((0, 0, 0, round(255 * (1 - background_brightness / 100))))
-        screen.blit(shade, (0, 0))
+    image = shaded_background(background_brightness)
+    # Copy only the visible rectangle, instead of blending full-screen layers.
+    offset = 0 if on_main_screen else int(game_ticks() * 0.045) % image.get_height()
+    source_y = (-offset) % image.get_height()
+    height = min(screen.get_height(), image.get_height() - source_y)
+    screen.blit(image, (0, 0), (0, source_y, screen.get_width(), height))
+    if height < screen.get_height():
+        screen.blit(image, (0, height),
+                    (0, 0, screen.get_width(), screen.get_height() - height))
+
+
+def show_fps():
+    label = f"{round(clock.get_fps())}fps"
+    rendered, _ = render_ui_text(label, label_font, (111, 233, 188))
+    rect = rendered.get_rect(topright=(screen.get_width() - 12, 4))
+    pygame.draw.rect(screen, (13, 23, 38), rect.inflate(10, 4), border_radius=4)
+    screen.blit(rendered, rect)
 
 
 @lru_cache(maxsize=256)
@@ -777,8 +805,7 @@ def buy_upgrade(name):
 
 
 def show_shop():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((5, 12, 24, 245))
+    overlay = overlay_surface((5, 12, 24, 245))
     screen.blit(overlay, (0, 0))
     draw_ui_text("飞机增幅商店", font, (255, 215, 90),
                  (screen.get_width() // 2, 230), centered=True)
@@ -833,8 +860,7 @@ def choose_run_boost(name):
 
 
 def show_run_boosts():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((5, 12, 24, 240))
+    overlay = overlay_surface((5, 12, 24, 240))
     screen.blit(overlay, (0, 0))
     draw_ui_text(f"阶段 {current_level} 完成 · 选择增幅", font, GREEN,
                  (screen.get_width() // 2, 230), centered=True)
@@ -880,8 +906,7 @@ def difficulty_button(index):
 
 
 def show_difficulty_selection():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((5, 12, 24, 240))
+    overlay = overlay_surface((5, 12, 24, 240))
     screen.blit(overlay, (0, 0))
     draw_ui_text(f"关卡 {selected_level} · 选择难度", font, (238, 246, 255),
                  (screen.get_width() // 2, 320), centered=True)
@@ -906,8 +931,7 @@ def level_color(level):
 
 
 def show_main_screen():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((5, 12, 24, 220))
+    overlay = overlay_surface((5, 12, 24, 220))
     screen.blit(overlay, (0, 0))
     draw_ui_text("关卡选择", death_font, (238, 246, 255),
                  (screen.get_width() // 2, 175), centered=True)
@@ -982,10 +1006,11 @@ def bullet_art(homing, color, angle):
 
 class Bullet:
     def __init__(self, x, y, angle=0, homing=False, target=None, damage=None, color=None,
-                 splitting=False):
+                 splitting=False, homing_fragment=False):
+        self.homing_fragment = homing_fragment
         self.splitting = splitting
         self.homing = homing
-        self.damage = damage if damage is not None else (3 if homing else 1)
+        self.damage = damage if damage is not None else (5 if homing else 1)
         self.target = target
         self.speed = 7 if homing else 8
         self.frames_left = 360
@@ -1043,10 +1068,28 @@ class Bullet:
                         active_targets.intersection_update(enemies)
                     return True
                 damage_enemy(e, self.damage)
+                if self.homing:
+                    position = (enemy_rect.x + contact[0], enemy_rect.y + contact[1])
+                    self.homing_explosion(position)
                 if active_targets is not None and e not in enemies:
                     active_targets.discard(e)
                 return True
         return False
+
+    def homing_explosion(self, position):
+        explosions.append(Explosion(position))
+        play_sound("explosion")
+        if self.homing_fragment:
+            return
+        targets = sorted(visible_enemies(), key=lambda e:
+                         enemy_center(e).distance_squared_to(pygame.Vector2(position)))
+        for index, angle in enumerate((0, 120, 240)):
+            direction = pygame.Vector2(0, -1).rotate(angle)
+            spawn = pygame.Vector2(position) + direction * 16
+            target = targets[index % len(targets)] if targets else None
+            bullets.append(Bullet(spawn.x, spawn.y, angle=angle, homing=True,
+                                  target=target, damage=3, color=self.color,
+                                  homing_fragment=True))
 
     def explode(self, position):
         global score
@@ -1233,10 +1276,12 @@ def shou_bullet():
 
 
 def shou_enemy():
+    draws = []
     for e in enemies[:]:
         e.move()
         e.shoot()
-        screen.blit(e.img, (e.x, e.y))
+        draws.append((e.img, (e.x, e.y)))
+    screen.blits(draws, doreturn=False)
 
 
 def show_enemy_bullets():
@@ -1288,8 +1333,7 @@ def restart_game(level=1, mode="easy"):
 
 
 def show_game_over():
-    overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    overlay.fill((0, 0, 0, 185))
+    overlay = overlay_surface((0, 0, 0, 185))
     screen.blit(overlay, (0, 0))
     draw_ui_text("游戏胜利！" if game_won else "挑战失败！", death_font, (241, 246, 255),
                  screen.get_rect().center, centered=True)
@@ -1300,15 +1344,51 @@ def show_game_over():
         draw_ui_text(label, button_font, color, rect.center, centered=True)
 
 
+def toggle_fullscreen():
+    global display_surface, fullscreen
+    target = not fullscreen
+    flags = pygame.SCALED | (pygame.FULLSCREEN if target else 0)
+    try:
+        display_surface = pygame.display.set_mode((1920, 1080), flags)
+        fullscreen = target
+    except pygame.error as error:
+        print(f"全屏切换失败：{error}")
+
+
+def show_resume_prompt():
+    screen.blit(overlay_surface((5, 12, 24, 245)), (0, 0))
+    stage = saved_run.get("level", 1) if saved_run else 1
+    draw_ui_text(f"无尽挑战 · 阶段 {stage}", font, (238, 246, 255),
+                 (screen.get_width() // 2, 300), centered=True)
+    draw_ui_text("发现上次的挑战进度", key_font, (190, 208, 226),
+                 (screen.get_width() // 2, 355), centered=True)
+    draw_button(difficulty_button(0), "继续游戏", GREEN)
+    draw_button(difficulty_button(1), "重新开始", RED)
+
+
 def handle_event(event):
-    global running, selected_level, level_page, shop_open
+    global running, selected_level, level_page, shop_open, resume_prompt
     if event.type == pygame.QUIT:
         capture_run()
         running = False
+    elif event.type == pygame.KEYDOWN and (
+            event.key == pygame.K_F11 or
+            (event.key == pygame.K_RETURN and getattr(event, "mod", 0) & pygame.KMOD_ALT)):
+        held_fire_keys.clear()
+        toggle_fullscreen()
     elif event.type == pygame.KEYUP and event.key in fire_keys:
         held_fire_keys.pop(event.key, None)
     elif event.type == pygame.WINDOWFOCUSLOST:
         held_fire_keys.clear()
+    elif resume_prompt:
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if difficulty_button(0).collidepoint(event.pos):
+                resume_prompt = False
+                resume_run()
+            elif difficulty_button(1).collidepoint(event.pos):
+                resume_prompt = False
+                restart_game(1, "endless")
+                capture_run()
     elif choosing_boost:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
             return_to_main_screen()
@@ -1342,7 +1422,10 @@ def handle_event(event):
             return
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if pygame.Rect(28, 240, 300, 58).collidepoint(event.pos):
-                restart_game(1, "endless")
+                if saved_run and saved_run.get("mode") == "endless":
+                    resume_prompt = True
+                else:
+                    restart_game(1, "endless")
                 return
             if pygame.Rect(28, 110, 300, 58).collidepoint(event.pos):
                 if 25 in completed_levels:
@@ -1438,16 +1521,17 @@ running = True
 load_progress()
 start_background_music()
 return_to_main_screen()
+resume_prompt = False
 screen.blit(bgImg, (0, 0))
 
 
 while running:
     update_music()
-    draw_background()
     for event in pygame.event.get():
         handle_event(event)
     if not running:
         break
+    draw_background()
     if not on_main_screen:
         if not game_over and not settings_open and not choosing_boost:
             move_player()
@@ -1481,8 +1565,12 @@ while running:
         show_shop()
     if settings_open:
         show_settings()
-    pygame.display.update()
-    clock.tick(60)
+    if resume_prompt:
+        show_resume_prompt()
+    show_fps()
+    display_surface.blit(screen, (0, 0))
+    pygame.display.flip()
+    clock.tick(0)
 
 save_progress()
 pygame.quit()

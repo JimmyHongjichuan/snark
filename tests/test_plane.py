@@ -112,6 +112,42 @@ class PlaneTests(unittest.TestCase):
         self.assertEqual(g['run_boosts']['damage'], 0)
         g['restart_game']()
 
+    def test_homing_impact_spawns_three_fragments(self):
+        g = self.game
+        enemy = self.solid_enemy()
+        enemy.hp = 100
+        g['bullets'].clear()
+        shot = g['Bullet'](130, 130, homing=True)
+        self.assertEqual(shot.damage, 5)
+        self.assertTrue(shot.hit())
+        self.assertEqual(enemy.hp, 95)
+        self.assertEqual(len(g['bullets']), 3)
+        self.assertTrue(all(b.homing and b.damage == 3 and b.homing_fragment
+                            for b in g['bullets']))
+        fragment = g['bullets'].pop()
+        g['bullets'].clear()
+        fragment.x = fragment.y = 130
+        self.assertTrue(fragment.hit())
+        self.assertEqual(enemy.hp, 92)
+        self.assertEqual(g['bullets'], [])
+
+    def test_fullscreen_preserves_complete_drawing_canvas(self):
+        g = self.game
+        canvas = g['screen']
+        display = g['display_surface']
+        original = g['fullscreen']
+        try:
+            with patch.object(g['pygame'].display, 'set_mode', return_value=display) as mode:
+                g['toggle_fullscreen']()
+                self.assertIs(g['screen'], canvas)
+                self.assertEqual(g['fullscreen'], not original)
+                g['draw_background']()
+                g['toggle_fullscreen']()
+                self.assertIs(g['screen'], canvas)
+                self.assertEqual(mode.call_count, 2)
+        finally:
+            g['fullscreen'] = original
+
     def solid_enemy(self, x=120, y=120):
         g = self.game
         enemy = g['Enemy']()
