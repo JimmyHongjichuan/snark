@@ -13,7 +13,14 @@ WHITE = (255, 255, 255)
 BLACK = (22, 24, 28)
 BLUE = (30, 79, 164)
 RED = (157, 50, 51)
-PLAYER, ENEMY = 1, 2
+PLAYER = 1
+FACTION_COLORS = (
+    (BLUE, (194, 219, 255)), (RED, (255, 205, 199)),
+    ((108, 57, 153), (228, 207, 249)), ((144, 76, 20), (255, 219, 182)),
+    ((29, 109, 88), (185, 233, 210)), ((143, 53, 103), (251, 205, 229)),
+    ((88, 95, 32), (223, 230, 164)),
+)
+MAX_ENEMIES = len(FACTION_COLORS) - 1
 DEFAULT_NICKNAME = "玩家"
 NICKNAME_FILE = Path(__file__).resolve().with_name("cf_nickname.txt")
 
@@ -31,13 +38,13 @@ class Land:
 # Inclusive column spans, arranged north to south for each continent.
 CONTINENTS = (
     (0, (((0, 7),), ((0, 8),), ((1, 7),), ((1, 6),),
-         ((2, 5),), ((3, 4),), ((4, 4),), ((4, 5),))),
-    (7, (((6, 8),), ((5, 9),), ((5, 9),), ((6, 8),), ((6, 7),))),
-    (0, (((13, 22),), ((12, 23),), ((11, 23),), ((12, 22),),
-         ((12, 20),), ((14, 19),), ((16, 19),))),
+         ((1, 5),), ((2, 4),), ((3, 4),), ((4, 5),))),
+    (7, (((6, 8),), ((5, 9),), ((5, 9),), ((5, 8),), ((6, 8),), ((6, 7),))),
+    (0, (((12, 24),), ((12, 25),), ((11, 25),), ((12, 24),),
+         ((12, 21),), ((14, 20),), ((16, 19),))),
     (5, (((10, 13),), ((9, 14),), ((10, 14),), ((11, 14),),
-         ((11, 13),), ((12, 13),))),
-    (8, (((19, 21),), ((18, 22),), ((18, 22),), ((19, 21),))),
+         ((10, 14),), ((11, 14),), ((12, 13),))),
+    (8, (((19, 22),), ((18, 22),), ((17, 22),), ((18, 21),), ((20, 21),))),
 )
 
 # Greenland, Iceland, the British Isles, the Caribbean, Japan, island
@@ -46,6 +53,9 @@ ISLANDS = (
     ((9, 0), (10, 0), (9, 1), (10, 1)), ((11, 1),), ((10, 3),),
     ((6, 5), (7, 5)), ((8, 6),), ((23, 4),), ((22, 5),), ((21, 6),),
     ((18, 7), (19, 7)), ((21, 7),), ((15, 9),), ((23, 10), (23, 11)),
+    ((24, 5),), ((25, 7),), ((23, 8),), ((25, 10),), ((22, 12),),
+    ((16, 8),), ((17, 7),), ((9, 4),), ((9, 6),), ((9, 11),),
+    ((1, 7),), ((2, 9),), ((3, 11),), ((15, 12),),
 )
 
 SEA_ROUTES = (
@@ -56,6 +66,15 @@ SEA_ROUTES = (
     ((22, 3), (23, 4)), ((23, 4), (22, 5)), ((22, 5), (21, 6)), ((20, 4), (21, 6)),
     ((18, 6), (18, 7)), ((19, 7), (19, 8)), ((21, 6), (21, 7)),
     ((21, 7), (21, 8)), ((22, 10), (23, 10)),
+    ((23, 4), (24, 5)), ((24, 5), (25, 7)), ((25, 7), (23, 8)),
+    ((23, 8), (22, 8)), ((25, 7), (25, 10)), ((25, 10), (23, 10)),
+    ((23, 11), (22, 12)), ((22, 12), (21, 12)), ((21, 6), (23, 8)),
+    ((18, 7), (17, 7)), ((17, 7), (16, 8)), ((16, 8), (15, 9)),
+    ((16, 8), (17, 10)), ((10, 3), (9, 4)), ((9, 4), (9, 6)),
+    ((9, 6), (8, 7)), ((9, 6), (10, 5)), ((9, 8), (9, 11)),
+    ((9, 11), (11, 10)), ((9, 11), (8, 10)), ((1, 7), (3, 6)),
+    ((1, 7), (2, 9)), ((2, 9), (3, 11)), ((3, 11), (6, 11)),
+    ((15, 12), (13, 11)), ((15, 12), (17, 10)), ((15, 12), (15, 9)),
 )
 
 
@@ -71,9 +90,9 @@ def make_map():
     for region, island in enumerate(ISLANDS, len(CONTINENTS)):
         regions.update(dict.fromkeys(island, region))
     vertices = {
-        (c, r): (47 + c * 76 + rng.randint(-21, 21),
-                 122 + r * 72 + rng.randint(-20, 20))
-        for r in range(13) for c in range(25)
+        (c, r): (32 + c * 71 + rng.randint(-17, 17),
+                 115 + r * 67 + rng.randint(-16, 16))
+        for r in range(14) for c in range(27)
     }
     junctions = {}
     diagonal_neighbors = {cell: set() for cell in regions}
@@ -188,15 +207,19 @@ def contains(polygon, point):
 
 
 class Match:
-    def __init__(self):
+    def __init__(self, enemy_count=1):
         self.lands, self.crossings = make_map()
         self.side = PLAYER
         self.round = 1
+        self.enemy_count = enemy_count
 
     def start(self, home):
-        distance = distances(self.lands, [home])
-        enemy = random.choice([i for i, d in distance.items() if d == max(distance.values())])
-        for index, owner in ((home, PLAYER), (enemy, ENEMY)):
+        bases = [home]
+        for _ in range(self.enemy_count):
+            distance = distances(self.lands, bases)
+            farthest = max(distance.values())
+            bases.append(random.choice([i for i, steps in distance.items() if steps == farthest]))
+        for owner, index in enumerate(bases, PLAYER):
             self.lands[index].owner = owner
             self.lands[index].troops = 100
         self.begin_turn()
@@ -210,11 +233,12 @@ class Match:
                 land.ready = land.troops
 
     def end_turn(self):
-        if self.side == PLAYER:
-            self.side = ENEMY
-        else:
-            self.side = PLAYER
+        active = sorted({land.owner for land in self.lands if land.owner})
+        next_side = next((owner for owner in active if owner > self.side), None)
+        if next_side is None:
+            next_side = active[0]
             self.round += 1
+        self.side = next_side
         self.begin_turn()
 
     def move(self, source, target, amount=None):
@@ -231,6 +255,27 @@ class Match:
         b.troops += amount
         a.troops -= amount
         a.ready -= amount
+        return ""
+
+    def attack_sources(self, target):
+        return sorted(source for source in self.lands[target].neighbors
+                      if self.lands[source].owner == self.side and self.lands[source].ready)
+
+    def joint_attack(self, target):
+        land = self.lands[target]
+        if land.owner in (0, self.side):
+            return "请选择一块敌方领地。"
+        sources = self.attack_sources(target)
+        if len(sources) < 2:
+            return "合攻需要至少两块相邻己方领地拥有可移动兵力。"
+        total = sum(self.lands[source].ready for source in sources)
+        if total <= land.troops:
+            return f"合攻兵力 {total}W 必须严格多于守军 {land.troops}W。"
+        land.owner = self.side
+        land.troops = 0
+        land.ready = 0
+        for source in sources:
+            self.move(source, target)
         return ""
 
     def gather(self, target):
@@ -251,21 +296,30 @@ class Match:
         return next(iter(owners)) if len(owners) == 1 else None
 
     def play_enemy(self):
-        targets = [i for i, land in enumerate(self.lands) if land.owner == PLAYER]
+        targets = [i for i, land in enumerate(self.lands) if land.owner not in (0, self.side)]
+        if not targets:
+            return
+        for target in sorted(targets, key=lambda i: (self.lands[i].troops, i)):
+            sources = self.attack_sources(target)
+            if len(sources) >= 2 and max(self.lands[i].ready for i in sources) <= self.lands[target].troops:
+                self.joint_attack(target)
+                if self.winner():
+                    return
+        targets = [i for i, land in enumerate(self.lands) if land.owner not in (0, self.side)]
         distance = distances(self.lands, targets)
         sources = sorted(
-            (i for i, land in enumerate(self.lands) if land.owner == ENEMY and land.ready),
+            (i for i, land in enumerate(self.lands) if land.owner == self.side and land.ready),
             key=lambda i: -self.lands[i].ready,
         )
         for index in sources:
             land = self.lands[index]
             options = [
                 i for i in land.neighbors
-                if self.lands[i].owner != PLAYER or land.ready > self.lands[i].troops
+                if self.lands[i].owner in (0, self.side) or land.ready > self.lands[i].troops
             ]
             if options:
                 target = min(options, key=lambda i: (
-                    self.lands[i].owner != PLAYER, distance[i],
+                    self.lands[i].owner in (0, self.side), distance[i],
                     self.lands[i].owner != 0, i,
                 ))
                 if distance[target] < distance[index] or self.lands[target].owner == 0:
@@ -291,9 +345,17 @@ def font_paths():
 class Game:
     def __init__(self):
         pygame.init()
-        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        self.display = pygame.display.set_mode((WIDTH, HEIGHT))
+        self.screen = pygame.Surface((WIDTH, HEIGHT)).convert()
+        self.scene_dirty = True
+        self.hovered_button = None
+        self.enemy_count = 1
         pygame.display.set_caption("CF世界纷争")
-        self.clock = pygame.time.Clock()
+        self.fps = None
+        self.fps_badge = None
+        self.fps_badge_value = None
+        self.fps_frames = 0
+        self.fps_sample_at = 0
         self.menu_background = self.build_menu_background()
         self.regular_font, self.bold_font = font_paths()
         self.title_font = next((path for path in (
@@ -317,8 +379,10 @@ class Game:
         self.started = False
         self.notice = ""
         self.enemy_at = None
+        self.paused_at = None
         self.split_target = None
         self.split_amount = ""
+        self.joint_mode = False
 
     def font(self, size, style):
         key = (size, style)
@@ -372,15 +436,20 @@ class Game:
         self.label(label, rect.center, 22, WHITE if primary else BLUE, True, style="bold")
 
     nickname_box = pygame.Rect(86, 113, 410, 62)
+    fewer_enemies_button = pygame.Rect(1438, 410, 52, 42)
+    more_enemies_button = pygame.Rect(1736, 410, 52, 42)
     start_button = pygame.Rect(1438, 471, 350, 72)
     quit_button = pygame.Rect(1438, 562, 350, 72)
     confirm_button = pygame.Rect(1618, 1025, 113, 42)
     cancel_button = pygame.Rect(1745, 1025, 129, 42)
+    joint_button = pygame.Rect(1202, 1025, 125, 42)
     gather_button = pygame.Rect(1340, 1025, 125, 42)
     split_button = pygame.Rect(1478, 1025, 125, 42)
     amount_box = pygame.Rect(700, 526, 520, 58)
     send_button = pygame.Rect(700, 614, 253, 48)
     back_button = pygame.Rect(967, 614, 253, 48)
+    resume_button = pygame.Rect(790, 488, 340, 62)
+    exit_button = pygame.Rect(790, 569, 340, 62)
 
     def build_menu_background(self):
         background = pygame.Surface((WIDTH, HEIGHT))
@@ -428,6 +497,9 @@ class Game:
             self.label("昵称保存失败", (86, 183), 17, (255, 171, 163))
         self.draw_menu_title()
         pygame.draw.rect(self.screen, (100, 178, 255), (86, 365, 86, 5), border_radius=2)
+        self.button(self.fewer_enemies_button, "−", False)
+        self.label(f"敌军数量  {self.enemy_count}", (1613, 431), 22, WHITE, True)
+        self.button(self.more_enemies_button, "+", False)
         self.button(self.start_button, "开始游戏")
         self.button(self.quit_button, "结束游戏", False)
         if self.result:
@@ -441,7 +513,7 @@ class Game:
         for a, b in match.crossings:
             draw_sea_route(self.screen, (78, 122, 162), lands[a].center, lands[b].center, 3)
         for i, land in enumerate(lands):
-            fill = {0: WHITE, PLAYER: (194, 219, 255), ENEMY: (255, 205, 199)}[land.owner]
+            fill = FACTION_COLORS[land.owner - 1][1] if land.owner else WHITE
             if i == self.selected:
                 fill = (255, 226, 153)
             pygame.draw.polygon(self.screen, fill, land.polygon)
@@ -449,11 +521,14 @@ class Game:
             pygame.draw.aalines(self.screen, BLACK, True, land.polygon)
             if land.owner:
                 x, y = land.center
-                initial = self.nickname[0].upper() if land.owner == PLAYER else "敌"
-                color, accent = (BLUE, (191, 218, 255)) if land.owner == PLAYER else (
-                    RED, (255, 215, 209))
+                initial = self.nickname[0].upper() if land.owner == PLAYER else f"敌{land.owner - 1}"
+                color, accent = FACTION_COLORS[land.owner - 1]
                 self.label(initial, (x, y - 14), 23, color, True, style="bold", max_width=50)
                 self.draw_troop_count(land.troops, (x, y + 13), color, accent)
+        if self.joint_mode:
+            for i, land in enumerate(lands):
+                if land.owner not in (0, PLAYER) and len(match.attack_sources(i)) >= 2:
+                    pygame.draw.polygon(self.screen, (178, 104, 24), land.polygon, 3)
         if self.started and self.selected is not None:
             for neighbor in lands[self.selected].neighbors:
                 pygame.draw.polygon(self.screen, (44, 128, 92), lands[neighbor].polygon, 3)
@@ -463,16 +538,17 @@ class Game:
         pygame.draw.rect(self.screen, WHITE, (0, 0, WIDTH, 90))
         self.label("世界地图", (32, 13), 36, style="bold")
         if self.started:
-            side = self.nickname if match.side == PLAYER else "电脑"
+            side = self.nickname if match.side == PLAYER else f"敌军 {match.side - 1}"
             self.label(f"第 {match.round} 回合 · {side}行动", (32, 59))
         else:
             self.label("选择一块土地作为起点", (32, 59))
-        self.label("蓝色：己方    红色：敌方    蓝色虚线：海上通路", (1370, 31), 17)
+        self.label("蓝色：己方    敌军按颜色编号    虚线：海上通路", (1370, 31), 17)
 
         pygame.draw.rect(self.screen, (242, 246, 252), (0, 1010, WIDTH, 70))
         self.label(self.notice, (30, 1031), 21)
         if self.started and match.side == PLAYER:
             self.button(self.cancel_button, "结束回合")
+            self.button(self.joint_button, "取消合攻" if self.joint_mode else "合攻", False)
             if self.selected is not None:
                 self.button(self.gather_button, "集兵", False)
                 if lands[self.selected].ready:
@@ -494,7 +570,7 @@ class Game:
         target = self.match.lands[self.split_target]
         self.label("向相邻领地分兵", (700, 425), 34, style="bold")
         detail = f"可派 1–{source.ready}W"
-        if target.owner == ENEMY:
+        if target.owner not in (0, PLAYER):
             detail += f" · 敌方守军 {target.troops}W"
         self.label(detail, (700, 484))
         pygame.draw.rect(self.screen, BLUE, self.amount_box, 2, border_radius=8)
@@ -563,11 +639,16 @@ class Game:
 
     def menu_click(self, position):
         self.set_editing(self.nickname_box.collidepoint(position))
-        if self.start_button.collidepoint(position):
+        if self.fewer_enemies_button.collidepoint(position):
+            self.enemy_count = max(1, self.enemy_count - 1)
+        elif self.more_enemies_button.collidepoint(position):
+            self.enemy_count = min(MAX_ENEMIES, self.enemy_count + 1)
+        elif self.start_button.collidepoint(position):
             self.save_nickname()
-            self.match = Match()
+            self.match = Match(self.enemy_count)
             self.started = False
             self.selected = None
+            self.joint_mode = False
             self.notice = "点击任一块土地，再确认。"
         elif self.quit_button.collidepoint(position):
             self.running = False
@@ -576,7 +657,8 @@ class Game:
         winner = self.match.winner()
         if winner:
             self.close_split()
-            self.result = f"{self.nickname if winner == PLAYER else '电脑'}获胜！"
+            name = self.nickname if winner == PLAYER else f"敌军 {winner - 1}"
+            self.result = f"{name}获胜！"
             self.match = None
             self.enemy_at = None
         return winner
@@ -591,6 +673,13 @@ class Game:
                 self.close_split()
                 self.split_target = -1
                 self.notice = "点击相邻领地，输入派兵数量。"
+            return
+        if self.started and self.joint_button.collidepoint(position):
+            self.close_split()
+            self.selected = None
+            self.joint_mode = not self.joint_mode
+            self.notice = ("点击橙色边框的敌方领地，调动相邻己方可移动兵力。"
+                           if self.joint_mode else "已取消合攻。")
             return
         if self.started and self.selected is not None and self.gather_button.collidepoint(position):
             self.close_split()
@@ -620,7 +709,8 @@ class Game:
             self.close_split()
             self.match.end_turn()
             self.selected = None
-            self.notice = "电脑正在行动……"
+            self.joint_mode = False
+            self.notice = f"敌军 {self.match.side - 1} 正在行动……"
             self.enemy_at = pygame.time.get_ticks() + 450
             return
 
@@ -630,6 +720,13 @@ class Game:
             return
         if not self.started:
             self.selected = index
+            return
+        if self.joint_mode:
+            error = self.match.joint_attack(index)
+            self.notice = error or "合攻成功。调入的兵力下次己方回合可再次移动。"
+            if not error:
+                self.joint_mode = False
+                self.finish_if_won()
             return
         if index == self.selected:
             self.close_split()
@@ -661,52 +758,134 @@ class Game:
         else:
             self.notice = "请选择己方领地。"
 
+    def count_frame(self, now):
+        self.fps_frames += 1
+        elapsed = now - self.fps_sample_at
+        if elapsed >= 1000:
+            self.fps = round(self.fps_frames * 1000 / elapsed)
+            self.fps_frames = 0
+            self.fps_sample_at = now
+
+    def draw_fps(self):
+        badge = pygame.Rect(WIDTH - 149, 20, 119, 36)
+        if self.fps != self.fps_badge_value or self.fps_badge is None:
+            self.fps_badge_value = self.fps
+            self.fps_badge = pygame.Surface(badge.size, pygame.SRCALPHA)
+            pygame.draw.rect(self.fps_badge, (22, 41, 65), self.fps_badge.get_rect(), border_radius=9)
+            value = "—" if self.fps is None else str(self.fps)
+            text = self.font(19, "number").render(f"{value} FPS", True, WHITE)
+            self.fps_badge.blit(text, text.get_rect(center=self.fps_badge.get_rect().center))
+        self.display.blit(self.fps_badge, badge)
+
+    def toggle_pause(self):
+        now = pygame.time.get_ticks()
+        if self.paused_at is None:
+            self.paused_at = now
+            pygame.key.stop_text_input()
+        else:
+            if self.enemy_at is not None:
+                self.enemy_at += now - self.paused_at
+            self.paused_at = None
+            if self.split_target is not None and self.split_target >= 0:
+                pygame.key.set_text_input_rect(self.amount_box)
+                pygame.key.start_text_input()
+
+    def draw_pause(self):
+        overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        overlay.fill((12, 23, 42, 156))
+        self.screen.blit(overlay, (0, 0))
+        pygame.draw.rect(self.screen, WHITE, (741, 372, 438, 305), border_radius=18)
+        self.label("设置", (960, 430), 36, center=True, style="bold")
+        self.button(self.resume_button, "继续游戏")
+        self.button(self.exit_button, "退出游戏", False)
+
+    def handle_event(self, event):
+        if event.type == pygame.MOUSEMOTION:
+            buttons = (
+                self.fewer_enemies_button, self.more_enemies_button, self.start_button,
+                self.quit_button, self.confirm_button, self.cancel_button,
+                self.joint_button, self.gather_button, self.split_button, self.send_button,
+                self.back_button,
+                self.resume_button, self.exit_button,
+            )
+            hovered = next((button for button in buttons if button.collidepoint(event.pos)), None)
+            self.scene_dirty |= hovered != self.hovered_button
+            self.hovered_button = hovered
+            return
+        if event.type in (pygame.KEYDOWN, pygame.TEXTINPUT, pygame.TEXTEDITING,
+                          pygame.MOUSEBUTTONDOWN):
+            self.scene_dirty = True
+        if event.type == pygame.QUIT:
+            self.running = False
+        elif self.match is not None and event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            self.toggle_pause()
+        elif self.paused_at is not None:
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if self.resume_button.collidepoint(event.pos):
+                    self.toggle_pause()
+                elif self.exit_button.collidepoint(event.pos):
+                    self.running = False
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if self.match is None:
+                self.menu_click(event.pos)
+            else:
+                self.map_click(event.pos)
+        elif self.split_target is not None and self.split_target >= 0:
+            if event.type == pygame.TEXTINPUT:
+                digits = "".join(c for c in event.text if c in "0123456789")
+                self.split_amount = (self.split_amount + digits)[:12]
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_BACKSPACE:
+                    self.split_amount = self.split_amount[:-1]
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    self.confirm_split()
+        elif self.editing and event.type == pygame.TEXTINPUT:
+            self.nickname = (self.nickname + event.text)[:12]
+            self.composition = ""
+        elif self.editing and event.type == pygame.TEXTEDITING:
+            self.composition = event.text[:12 - len(self.nickname)]
+        elif self.editing and event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_BACKSPACE and not self.composition:
+                self.nickname = self.nickname[:-1]
+            elif event.key in (pygame.K_RETURN, pygame.K_ESCAPE) and not self.composition:
+                self.set_editing(False)
+
+    def advance_enemy(self, now):
+        if self.paused_at is not None or self.enemy_at is None or now < self.enemy_at:
+            return
+        self.scene_dirty = True
+        self.enemy_at = None
+        self.match.play_enemy()
+        if self.finish_if_won():
+            return
+        self.match.end_turn()
+        if self.match.side == PLAYER:
+            self.notice = "轮到你了。点击自己的领地选择兵力。"
+        else:
+            self.notice = f"敌军 {self.match.side - 1} 正在行动……"
+            self.enemy_at = now + 450
+
     def run(self):
         self.set_editing(False)
+        self.fps_sample_at = pygame.time.get_ticks()
         while self.running:
             for event in pygame.event.get():
-                if event.type == pygame.QUIT:
-                    self.running = False
-                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if self.match is None:
-                        self.menu_click(event.pos)
-                    else:
-                        self.map_click(event.pos)
-                elif self.split_target is not None and self.split_target >= 0:
-                    if event.type == pygame.TEXTINPUT:
-                        digits = "".join(c for c in event.text if c in "0123456789")
-                        self.split_amount = (self.split_amount + digits)[:12]
-                    elif event.type == pygame.KEYDOWN:
-                        if event.key == pygame.K_BACKSPACE:
-                            self.split_amount = self.split_amount[:-1]
-                        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                            self.confirm_split()
-                        elif event.key == pygame.K_ESCAPE:
-                            self.close_split()
-                            self.split_target = -1
-                            self.notice = "点击相邻领地，输入派兵数量。"
-                elif self.editing and event.type == pygame.TEXTINPUT:
-                    self.nickname = (self.nickname + event.text)[:12]
-                    self.composition = ""
-                elif self.editing and event.type == pygame.TEXTEDITING:
-                    self.composition = event.text[:12 - len(self.nickname)]
-                elif self.editing and event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_BACKSPACE and not self.composition:
-                        self.nickname = self.nickname[:-1]
-                    elif event.key in (pygame.K_RETURN, pygame.K_ESCAPE) and not self.composition:
-                        self.set_editing(False)
-            if self.enemy_at is not None and pygame.time.get_ticks() >= self.enemy_at:
-                self.enemy_at = None
-                self.match.play_enemy()
-                if not self.finish_if_won():
-                    self.match.end_turn()
-                    self.notice = "轮到你了。点击自己的领地选择兵力。"
-            if self.match is None:
-                self.draw_menu()
-            else:
-                self.draw_map()
+                self.handle_event(event)
+            if not self.running:
+                break
+            self.advance_enemy(pygame.time.get_ticks())
+            if self.scene_dirty:
+                if self.match is None:
+                    self.draw_menu()
+                else:
+                    self.draw_map()
+                if self.paused_at is not None:
+                    self.draw_pause()
+                self.scene_dirty = False
+            self.display.blit(self.screen, (0, 0))
+            self.draw_fps()
             pygame.display.flip()
-            self.clock.tick(60)
+            self.count_frame(pygame.time.get_ticks())
         self.save_nickname()
         pygame.quit()
 
