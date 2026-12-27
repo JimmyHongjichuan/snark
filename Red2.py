@@ -174,20 +174,30 @@ def unit_name(kind):
     return UNIT_SPECS[kind]['name']
 
 def can_hit(unit,target):
+    if target.get('infesting'):return False
     return not UNIT_SPECS.get(target.get('kind'),{}).get('air',False) or UNIT_SPECS[unit['kind']]['aa']
 
 
 def tank_rank(unit):
     """Experience is the total production value of destroyed enemies."""
-    if unit.get('kind') not in ('tank','apocalypse'):return 0
+    spec=UNIT_SPECS.get(unit.get('kind'),{})
+    if not spec or unit.get('kind') in ('harvester','mcv','slave','engineer','spy','terror_drone','amphibious') or spec.get('trainable') is False:return 0
     xp=unit.get('xp',0)
-    cost=unit.get('cost',300)
+    cost=UNIT_SPECS.get(unit.get('kind'),{}).get('cost',unit.get('cost',300))
     return 2 if xp>=cost*6 else 1 if xp>=cost*3 else 0
 
 
 def rank_stars(unit):
-    if unit.get('kind') in ('tank','apocalypse'):return ('','★','★★★')[tank_rank(unit)]
-    return '★' if unit.get('kills',0)>=3 else ''
+    return ('','⌃','≋')[tank_rank(unit)]
+
+
+def draw_rank_insignia(surface,unit,x,y):
+    rank=tank_rank(unit)
+    for i in range(1 if rank==1 else 3 if rank==2 else 0):
+        yy=round(y+i*4)
+        points=[(round(x)-5,yy+3),(round(x),yy),(round(x)+5,yy+3)]
+        pygame.draw.lines(surface,(35,25,12),False,[(px,py+1) for px,py in points],3)
+        pygame.draw.lines(surface,(255,215,65),False,points,2)
 
 
 def deal_damage(target, amount, attacker=None):
@@ -195,13 +205,15 @@ def deal_damage(target, amount, attacker=None):
     rank=tank_rank(target)
     amount/=1.5 if rank else 1
     target['hp']-=amount
-    if attacker is not None and target['hp']<=0 and (target.get('side') is None or target.get('side')!=attacker.get('side')):
+    if attacker is not None and target['hp']<=0 and (target.get('side') is not None and hostile(attacker.get('side',0),target['side'])):
         attacker['kills']=attacker.get('kills',0)+1
-        if attacker.get('kind') in ('tank','apocalypse'):
+        if attacker.get('kind') in UNIT_SPECS:
             old=tank_rank(attacker)
-            value={'tank':300,'infantry':120,'harvester':500,'power':250,'refinery':600,'barracks':350,'factory':800,'turret':400,'radar':650}.get(target.get('kind'),1000)
-            value=target.get('cost',value)
-            attacker['xp']=min(attacker.get('cost',300)*6,attacker.get('xp',0)+value)
+            spec=UNIT_SPECS.get(target.get('kind'),{})
+            building=getattr(globals().get('Game3D'), 'BUILDINGS',{}).get(target.get('kind'))
+            value=spec.get('cost',building[0] if building else target.get('cost',1000))
+            cost=UNIT_SPECS[attacker['kind']]['cost']
+            attacker['xp']=min(cost*6,attacker.get('xp',0)+value)
             if tank_rank(attacker)>old:attacker['promoted']=True
     return amount
 
@@ -317,6 +329,40 @@ class Game:
                               max(20, min(MAP_H - 20, pos[1] + (i // 4) * 27)))
 
     def update_special_unit(self,u,dt):
+        parasite=u.get('parasite')
+        if parasite:
+            if parasite['hp']<=0:
+                u.pop('parasite',None)
+            else:
+                parasite.update(x=u['x'],y=u['y'])
+                deal_damage(u,35*dt,parasite)
+        if u['kind']=='terror_drone':
+            host=u.get('infesting')
+            if host:
+                if host['hp']<=0 or not any(host is v for v in self.units):
+                    u.pop('infesting',None)
+                    host.pop('parasite',None)
+                    u['target']=None
+                else:
+                    u.update(x=host['x'],y=host['y'])
+                    return True
+            victims=[v for v in self.units if v is not u and v['hp']>0
+                     and hostile(u['side'],v['side']) and not v.get('parasite')
+                     and UNIT_SPECS[v['kind']]['producer']=='factory'
+                     and not UNIT_SPECS[v['kind']].get('air')
+                     and not UNIT_SPECS[v['kind']].get('naval')
+                     and v['kind'] not in ('terror_drone','chaos_drone')]
+            explicit=u.get('attack')
+            victim=next((v for v in victims if v is explicit),None)
+            if victim is None and victims and not u.get('target'):
+                victim=min(victims,key=lambda v:math.dist((u['x'],u['y']),(v['x'],v['y'])))
+                if math.dist((u['x'],u['y']),(victim['x'],victim['y']))>230:victim=None
+            if victim:
+                if math.dist((u['x'],u['y']),(victim['x'],victim['y']))<25:
+                    victim['parasite']=u
+                    u.update(infesting=victim,attack=None,target=None)
+                else:self.move_unit(u,(victim['x'],victim['y']),dt*UNIT_SPECS[u['kind']]['speed'])
+                return True
         if u['kind']=='robot_tank' and (not self.structure_powered(u['side']) or not any(b['side']==u['side'] and b['kind']=='robot_control' and b['hp']>0 for b in self.buildings)):return True
         if self.update_structure_order(u,dt):return True
         if u['kind']=='slave' and self.update_slave_worker(u,dt):return True
@@ -447,7 +493,7 @@ class Game:
                     if u['kind']=='guardian' and not u.get('deployed'):damage=8
                     if u['kind']=='tank':damage=46 if SIDE_FACTIONS.get(u['side'],'苏军')=='苏军' else 38
                     if u['kind'] in ('tank','apocalypse'):damage*=(1,1.1,1.1)[rank]
-                    elif u.get('kills',0)>=3:damage*=1.25
+                    elif rank:damage*=1.1
                     spec=UNIT_SPECS[u['kind']]
                     infantry=UNIT_SPECS.get(enemy.get('kind'),{}).get('producer')=='barracks'
                     damage*=spec.get('anti_infantry',1) if infantry else spec.get('anti_armor',1) if enemy in self.units and not UNIT_SPECS[enemy['kind']].get('air') else 1
@@ -465,7 +511,7 @@ class Game:
                 self.sparks.append([u['x'], u['y'], .5])
                 if u['side'] == 1:
                     self.money += 45
-        self.selected = [u for u in self.selected if u['hp'] > 0]
+        self.selected = [u for u in self.selected if u['hp'] > 0 and not u.get('infesting')]
         for collection in (self.shots, self.sparks):
             for effect in collection[:]:
                 effect[-1] -= dt
@@ -671,7 +717,7 @@ class CommandGame(Game):
             if u.get('slave_miner'):
                 self.update_slave_miner(u,dt);continue
             refineries=[b for b in self.buildings if b['kind']=='refinery' and b['side']==u['side'] and b['hp']>0]
-            if not refineries:continue
+            u.setdefault('cargo',0)
             if SIDE_FACTIONS.get(u['side'])=='苏军':
                 u['miner_rof']=max(0,u.get('miner_rof',0)-dt)
                 threats=[v for v in self.units if hostile(u['side'],v['side']) and v['hp']>0 and not UNIT_SPECS[v['kind']].get('air') and math.dist((u['x'],u['y']),(v['x'],v['y']))<130]
@@ -683,7 +729,11 @@ class CommandGame(Game):
             if u.get('target'):
                 dest=u['target'];u['mining_state']='移动'
                 if math.dist((u['x'],u['y']),dest)<25:u['target']=None
-            elif u['cargo']>=capacity or u.get('mining_state')=='卸矿' or not minerals:
+            elif u['cargo']>=capacity or u.get('mining_state') in ('卸矿','返回矿场') or (not minerals and u['cargo']>0):
+                u.pop('ore_target',None)
+                if not refineries:
+                    u['mining_state']='等待矿场'
+                    continue
                 b=min(refineries,key=lambda b:math.dist((b['x'],b['y']),(u['x'],u['y'])))
                 dest=(b['x']+60,b['y']+40);u['mining_state']='返回矿场'
                 if SIDE_FACTIONS.get(u['side'])=='盟军' and u['cargo']>0 and not u.get('chrono_used'):
@@ -698,7 +748,17 @@ class CommandGame(Game):
                     if u['cargo']<=0:u.update(mining_state='寻矿',chrono_used=False)
                     continue
             else:
-                ore=min(minerals,key=lambda o:math.dist(o[:2],(u['x'],u['y'])))
+                if not minerals:
+                    u['mining_state']='矿区耗尽'
+                    u.pop('ore_target',None)
+                    continue
+                ore=u.get('ore_target')
+                if not any(ore is o for o in minerals):
+                    def mining_score(o):
+                        assigned=sum(v is not u and v.get('ore_target') is o and v['hp']>0 for v in harvesters)
+                        return math.dist(o[:2],(u['x'],u['y']))+assigned*100
+                    ore=min(minerals,key=mining_score)
+                    u['ore_target']=ore
                 dest=ore[:2];u['mining_state']='前往矿区'
                 if math.dist((u['x'],u['y']),dest)<24:
                     amount=min(ore[2],dt*90,capacity-u['cargo']);ore[2]-=amount;u['cargo']+=amount
@@ -832,7 +892,7 @@ class CommandGame(Game):
 
 class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
     ui_pointer=staticmethod(ui_mouse_pos)
-    unit_rank=staticmethod(lambda unit:tank_rank(unit) if unit['kind'] in ('tank','apocalypse') else 1 if unit.get('kills',0)>=3 else 0)
+    unit_rank=staticmethod(tank_rank)
     national_units=COUNTRY_UNITS
     country_rules=SIDE_COUNTRIES
     ai_defenses={'turret','tesla','flak_cannon','gattling_cannon','psychic_tower','prism_tower','tank_bunker','grand_cannon_defense'}
@@ -1123,6 +1183,8 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
                     if unit['side']==depot['side'] and spec['producer']!='barracks' and not spec.get('air') and compatible and unit['hp']>0 and math.dist((unit['x'],unit['y']),(depot['x'],depot['y']))<120:
                         amount=max(0,min(dt*20,spec['hp']-unit['hp'],self.side_money(unit['side'])*2))
                         unit['hp']+=amount;self.side_money(unit['side'],-amount*.5)
+                        parasite=unit.pop('parasite',None)
+                        if parasite:parasite['hp']=0
         for building in self.buildings:
             controller=building.get('controller')
             if controller and (controller['hp']<=0 or not any(controller is u for u in self.units)):
@@ -1140,7 +1202,7 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
             if effect[-1]<=0:self.elite_trails.remove(effect)
         for u in self.units:
             if u.pop('promoted',False) and u['side']==0:
-                self.notify('单位晋升：'+('三星精英坦克！强化炮火与自动维修已启用' if tank_rank(u)==2 else '一星老兵坦克'))
+                self.notify('单位晋升：'+('精英单位' if tank_rank(u)==2 else '老兵单位'))
         for b in [self.bases[0]]+[b for b in self.buildings if b['side']==0]:
             maximum=1600 if b is self.bases[0] else self.BUILDINGS[b['kind']][1]
             if b.get('repairing') and b['hp']>0:
@@ -1210,7 +1272,7 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
         return pygame.Rect(min(start[0],x),min(start[1],y),abs(start[0]-x)+1,abs(start[1]-y)+1)
 
     def box_candidates(self,rect):
-        picked=[u for u in self.units if u['side']==0 and u['hp']>0 and rect.collidepoint(self.project(u['x'],u['y'],12)[0])]
+        picked=[u for u in self.units if u['side']==0 and u['hp']>0 and not u.get('infesting') and rect.collidepoint(self.project(u['x'],u['y'],12)[0])]
         fighters=[u for u in picked if u['kind'] not in ('harvester','mcv')]
         return fighters or picked
 
@@ -1232,7 +1294,7 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
             self.selected_structure=min(structures,key=lambda b:math.dist((b['x'],b['y']),world)) if structures else None
             if self.selected_structure:
                 self.selected=[];self.notify('选中'+self.BUILDINGS.get(self.selected_structure['kind'],(0,0,UNIT_SPECS.get(self.selected_structure['kind'],{}).get('name','建筑')))[2]+'：D 释放驻军；超武点击侧栏');return
-            candidates=[u for u in self.units if u['side']==0 and u['hp']>0]
+            candidates=[u for u in self.units if u['side']==0 and u['hp']>0 and not u.get('infesting')]
             nearby=[u for u in candidates if math.dist(self.project(u['x'],u['y'],12)[0],pos)<max(12,22*self.zoom)]
             picked=[min(nearby,key=lambda u:math.dist(self.project(u['x'],u['y'],12)[0],pos))] if nearby else []
         if mods & pygame.KMOD_SHIFT:
@@ -1313,7 +1375,7 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
         elif key==pygame.K_t and self.selected:
             kinds={u['kind'] for u in self.selected}
             all_map=self.elapsed-self.last_type_time<.5
-            self.selected=[u for u in self.units if u['side']==0 and u['kind'] in kinds and (all_map or pygame.Rect(0,0,FIELD,HEIGHT).collidepoint(self.project(u['x'],u['y'])[0]))]
+            self.selected=[u for u in self.units if u['side']==0 and not u.get('infesting') and u['kind'] in kinds and (all_map or pygame.Rect(0,0,FIELD,HEIGHT).collidepoint(self.project(u['x'],u['y'])[0]))]
             self.last_type_time=self.elapsed
             if self.selected:self.play_unit_voice(self.selected[0],'select')
         elif key==pygame.K_s:
@@ -1472,7 +1534,7 @@ class Game3D(OriginalHotkeys,EnemyAI,BuildingSystems,CommandGame):
             if u['side']==1 and not self.visible(u['x'],u['y']):continue
             (x,y),_=self.project(u['x'],u['y'],40)
             hpmax=UNIT_SPECS[u['kind']]['hp']
-            if rank_stars(u):self.text(rank_stars(u),x-7,y-27,(255,218,83))
+            draw_rank_insignia(self.screen,u,x,y-27)
             pygame.draw.rect(screen,(23,29,28),(x-15,y-5,30,4))
             pygame.draw.rect(screen,side_color(u['side']),(x-15,y-5,30*max(0,u['hp'])/hpmax,4))
         for side,b in enumerate(self.bases):
@@ -2278,6 +2340,7 @@ class Game2D(Game3D):
         return rect
 
     def draw_unit_sprite(self,unit):
+        if unit.get('infesting'):return True
         spec=UNIT_SPECS[unit['kind']]
         size=(38,28) if spec['producer']=='barracks' else (64,44) if spec.get('air') or spec.get('naval') else (48,34)
         rect=self.draw_world_icon(unit,size)
@@ -2290,6 +2353,15 @@ class Game2D(Game3D):
                 pygame.draw.circle(self.screen,(115,105,78),(round(px),round(py)),max(1,round(3*(1-phase))))
             nose=(round(unit['x']+math.cos(angle)*28),round(unit['y']+math.sin(angle)*28))
             pygame.draw.line(self.screen,side_color(unit['side']),rect.center,nose,1)
+        if unit['kind']=='harvester':
+            capacity=700 if SIDE_FACTIONS.get(unit['side'])=='苏军' else 350
+            cargo=unit.get('cargo',0)
+            if not unit.get('slave_miner'):
+                bar=pygame.Rect(rect.left,rect.bottom+4,rect.width,4)
+                pygame.draw.rect(self.screen,(35,38,30),bar)
+                pygame.draw.rect(self.screen,(225,185,65),(bar.x,bar.y,round(bar.width*min(1,cargo/capacity)),bar.height))
+                if any(unit is selected for selected in self.selected):self.cameo_label(unit.get('mining_state','寻矿')+' '+str(round(cargo))+'/'+str(capacity),rect.centerx,rect.bottom+12,12,(235,215,140))
+        if unit.get('parasite'):self.cameo_label('寄生',rect.centerx,rect.top-18,14,(255,115,75))
         if unit.get('occupants'):self.cameo_label(str(len(unit['occupants'])),rect.right-10,rect.top-11,20,(255,232,110))
         if unit.get('invulnerable'):pygame.draw.rect(self.screen,(247,239,185),rect.inflate(5,5),2)
         if unit.get('slave_miner') and unit.get('miner_deployed'):
@@ -2344,7 +2416,7 @@ class Game2D(Game3D):
                 pygame.draw.rect(s,(16,24,24),(x-16,y-26,32,4))
                 pygame.draw.rect(s,bar,(x-16,y-26,32*max(0,health),4))
             if u['kind']=='harvester':pygame.draw.rect(s,(224,188,72),(x-15,y+25,30*u['cargo']/(700 if SIDE_FACTIONS.get(u['side'])=='苏军' else 350),3))
-            if rank_stars(u):self.text(rank_stars(u),x-(23 if tank_rank(u)==2 else 8),y-47,(255,215,75))
+            draw_rank_insignia(self.screen,u,x,y-47)
         for x,y,xx,yy,_ in self.shots:
             if self.visible(x,y):pygame.draw.line(s,(255,229,140),(x,y),(xx,yy),2)
         for x,y,t in self.sparks:

@@ -1,3 +1,4 @@
+import math
 import os
 import runpy
 import tempfile
@@ -47,7 +48,7 @@ class CFWorldTests(unittest.TestCase):
             ("基础资源", ("铁", "铜", "铝", "煤")),
             ("进阶资源", ("锡", "镍", "钨", "铬", "锌", "锰", "铅", "铀")),
             ("特殊矿物", ("硅", "磷", "硫", "石油", "萤石")),
-            ("产出资源", ("钢", "水", "水泥", "混凝土", "炸药")),
+            ("产出资源", ("钢", "水", "水泥", "混凝土", "炸药", "铝合金", "不锈钢", "浓缩铀")),
             ("气态", ("氢", "氧", "氮", "氦")),
             ("液态", ("液态氢", "液态氧", "液态氮", "液态氦")),
         )
@@ -91,13 +92,13 @@ class CFWorldTests(unittest.TestCase):
         player = self.world["PLAYER"]
         match.lands[0].owner = player
         costs = {
-            "采矿场": (2, 2, 1, 2, 0, "采矿升级"),
-            "电厂": (3, 1, 2, 1, 0, "电厂升级"),
-            "冶炼厂": (4, 2, 3, 3, 0, "冶炼升级"),
+            "采矿场": (2, 2, 1, 2, 0, "大矿井"),
+            "电厂": (3, 1, 2, 1, 0, "磁能反应炉"),
+            "冶炼厂": (4, 2, 3, 3, 0, "坩埚"),
             "兵营": (2, 1, 3, 2, 2, "兵力升级"),
-            "水厂": (5, 1, 3, 0, 1, "蓄水升级"),
+            "水厂": (5, 1, 3, 0, 1, "拦坝法"),
         }
-        self.assertEqual(self.world["BUILDINGS"], ("矿井", *costs, "水泥厂", "混凝土厂", "制气所", "液态富集厂", "炸药厂"))
+        self.assertEqual(self.world["BUILDINGS"], ("矿井", *costs, "水泥厂", "混凝土厂", "制气所", "液态富集厂", "炸药厂", "合金厂", "工厂", "科技研究所", "浓缩铀工厂", "核电站反应堆", "运河"))
         for name, (iron, copper, aluminum, coal, steel, tech) in costs.items():
             stock = list(self.world["mineral_amounts"]({"铁": iron, "铜": copper, "铝": aluminum,
                                                         "煤": coal, "钢": steel}))
@@ -114,6 +115,113 @@ class CFWorldTests(unittest.TestCase):
         self.game.draw_buildings()
         self.game.draw_research()
 
+    def test_water_tech_canal_wells_and_filter_draft(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        g.started = True
+        shore = next(iter(m.hydrology[1]))
+        a, b, c = [i for i in range(len(m.lands)) if not m.by_water(i)][:3]
+        for i in (shore, a, b):
+            m.lands[i].owner = 1
+        m.lands[shore].has_water_plant = True
+        stock = m.mineral_totals[1]
+        water = self.world["MINERAL_INDEX"]["水"]
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        self.click(g.research_tabs["水厂"].center)
+        for level, (cost, factories) in enumerate(((2, 3), (4, 4), (5.2, 7)), 1):
+            self.assertIn("引渠发", m.build(1, a, "运河"))
+            m.research[1] = cost
+            m.building_counts["工厂"][1] = factories - 1
+            self.assertTrue(m.research_next(1, "水厂"))
+            self.assertEqual(m.research[1], cost)
+            m.building_counts["工厂"][1] = factories
+            self.click(g.mining_button.center)
+            self.assertEqual(m.water_level[1], level)
+            self.assertEqual(m.research[1], 0)
+            stock[water] = 0
+            m.begin_turn()
+            self.assertEqual(stock[water], 2 + level)
+        g.draw_technology()
+        self.click(g.building_tab.center)
+        stock[:] = self.world["mineral_amounts"]({"钢": 1, "混凝土": 10})
+        self.assertTrue(m.build(1, [a, b], "运河"))
+        self.assertFalse(m.lands[a].has_canal)
+        self.click(g.building_names[self.world["BUILDINGS"].index("运河")].center)
+        self.click(g.panel_confirm.center)
+        with patch.object(g, "land_at", return_value=a):
+            self.click(self.world["MAP_VIEW"].center)
+        self.click(g.confirm_button.center)
+        self.assertTrue(m.lands[a].has_canal)
+        self.assertNotIn(a, m.rivers)
+        self.assertFalse(any(stock))
+        stock[:] = [2 * n for n in self.world["BUILDING_COSTS"]["水厂"]]
+        self.assertIsNone(m.build(1, a, "水厂"))
+        self.assertTrue(m.build(1, b, "水厂"))
+        m.research[1] = 7.4
+        self.assertIsNone(m.research_next(1, "水厂"))
+        m.research[1] = 9.4
+        m.building_counts["工厂"][1] = 11
+        self.assertIn("还缺", m.research_next(1, "水厂"))
+        self.assertEqual(m.research[1], 9.4)
+        self.assertIsNone(m.build(1, b, "水厂"))
+        self.assertIsNone(m.research_next(1, "水厂"))
+        self.assertEqual(m.research[1], 0)
+        self.assertEqual(m.water_output(1), 5)
+        for i in (a, b, shore):
+            m.lands[i].service_age = 1000000
+        m.round = 4
+        m.begin_turn()
+        self.assertEqual(m.reserves[1], 300000)
+        self.assertEqual(stock[water], 15)
+        m.lands[c].owner = 1
+        m.lands[c].service_age = 1000000
+        m.round += 1
+        m.begin_turn()
+        self.assertEqual(m.reserves[1], 650000)
+        m.round += 1
+        m.begin_turn()
+        self.assertEqual(m.reserves[1], m.service_limit(1))
+
+    def test_water_plants_require_coast_or_river_and_follow_capture(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        rivers, coast = m.hydrology
+        shore = next(iter(coast))
+        river = next(i for i in rivers if i not in coast)
+        inland = next(i for i in range(len(m.lands)) if i not in coast and i not in rivers)
+        for i in (shore, river, inland):
+            m.lands[i].owner = 1
+        cost = self.world["BUILDING_COSTS"]["水厂"]
+        stock = m.mineral_totals[1]
+        stock[:] = [2 * n for n in cost]
+        before = stock.copy()
+        self.assertTrue(m.build(1, None, "水厂"))
+        self.assertIn("沿海", m.build(1, [shore, inland], "水厂"))
+        self.assertEqual(stock, before)
+        self.assertEqual(m.water_capacity(1), 0)
+        g.started = True
+        self.click(g.technology_button.center)
+        self.click(g.building_names[self.world["BUILDINGS"].index("水厂")].center)
+        self.click(g.panel_confirm.center)
+        self.assertEqual(g.placing, "水厂")
+        g.draw_map()
+        with patch.object(g, "land_at", side_effect=[inland, shore, river]):
+            for _ in range(3):
+                self.click(self.world["MAP_VIEW"].center)
+        self.assertEqual(g.marked, {shore, river})
+        self.click(g.confirm_button.center)
+        self.assertFalse(any(stock))
+        self.assertEqual(m.water_capacity(1), 100)
+        self.assertTrue(m.build(1, shore, "水厂"))
+        m.side = 2
+        m.capture(m.lands[river])
+        self.assertEqual((m.water_capacity(1), m.water_capacity(2)), (50, 50))
+        m.begin_turn()
+        self.assertEqual(m.mineral_totals[2][self.world["MINERAL_INDEX"]["水"]], 2)
+
     def test_smelting_and_shared_water_capacity(self):
         self.start_match()
         match = self.game.match
@@ -123,7 +231,9 @@ class CFWorldTests(unittest.TestCase):
         match.power_plants[player] = 3
         stock[:] = [100] * len(stock)
         self.assertIsNone(match.build(player, None, "冶炼厂", 3))
-        self.assertIsNone(match.build(player, None, "水厂", 2))
+        for land in match.lands[:2]:
+            land.owner = player
+        self.assertIsNone(match.build(player, [0, 1], "水厂"))
         self.assertEqual(stock[index["钢"]], 98)
         stock[:] = [0] * len(stock)
         stock[index["铁"]] = 2
@@ -251,6 +361,277 @@ class CFWorldTests(unittest.TestCase):
         self.assertTrue(game.minimap_rect.contains(game.minimap_viewport()))
         game.draw_map()
 
+    def test_capture_front_follows_attack_direction(self):
+        remaining = self.world["remaining_land"]
+        square = [(0, 0), (100, 0), (100, 100), (0, 100)]
+        for origins, bounds in [([(-50, 50)], (25, 100)), ([(150, 50)], (0, 75)),
+                                ([(-50, 50), (150, 50)], (25, 75))]:
+            points = remaining(square, (50, 50), origins, 0.25)
+            xs = [x for x, y in points]
+            self.assertEqual((min(xs), max(xs)), bounds)
+
+    def test_simultaneous_captures_finish_together(self):
+        self.start_match()
+        game = self.game
+        match = game.match
+        source = next(i for i, land in enumerate(match.lands) if len(land.neighbors) >= 2)
+        land = match.lands[source]
+        land.owner, land.ready, land.troops = 1, 2, 2
+        targets = list(land.neighbors)[:2]
+        for target in targets:
+            self.assertEqual(match.move(source, target, 1), "")
+        with patch.object(pygame.time, "get_ticks", return_value=1000) as ticks:
+            game.draw_map()
+            ticks.return_value = 1210
+            game.draw_map()
+            self.assertEqual(set(game.unclaimed), set(targets))
+            ticks.return_value = 1420
+            game.draw_map()
+            self.assertFalse(match.advances)
+            self.assertFalse(game.unclaimed)
+
+    def test_population_ceiling_and_service_age(self):
+        m = self.world["Match"]()
+        for land in m.lands:
+            land.population = land.capacity
+            land.minors = land.population // 4
+            land.service_age = land.population // 3
+        m.lands[0].has_water_plant = True
+        self.assertEqual(m.lands[0].population_limit, m.lands[0].capacity * 6 // 5)
+        for _ in range(12):
+            total = m.population_total()
+            m.update_population()
+            self.assertEqual(m.population_total(), total + sum(l.births-l.deaths for l in m.lands))
+            self.assertTrue(all(0 <= l.service_age <= l.population <= l.population_limit for l in m.lands))
+            self.assertTrue(all(l.minors + l.service_age <= l.population for l in m.lands))
+
+    def test_conscription_limit_and_demobilization(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        g.selected = 0
+        land = m.lands[0]
+        self.assertLessEqual(land.troops, land.service_age // 5)
+        land.population, land.service_age = 3000, 1004
+        land.ready = land.troops = 60
+        self.assertEqual(m.service_limit(1), 200)
+        self.assertTrue(m.recruit(1, 141))
+        self.assertTrue(m.recruit(2, 1))
+        self.click(g.technology_button.center)
+        self.click(g.troops_tab.center)
+        g.technology_quantity = "140"
+        self.click(g.recruit_button.center)
+        self.assertEqual(m.reserves[1], 140)
+        self.assertTrue(m.recruit(1, 1))
+        g.technology_quantity = "90"
+        self.click(g.deploy_button.center)
+        self.assertEqual((land.troops, m.reserves[1], m.recruitable(1)), (150, 50, 0))
+        self.assertEqual(land.population, 3000)
+        land.service_age = 800
+        m.enforce_service_limit(1)
+        self.assertEqual((land.troops, m.reserves[1]), (150, 10))
+        land.service_age = 505
+        m.enforce_service_limit(1)
+        self.assertEqual((land.troops, land.ready, m.reserves[1]), (101, 101, 0))
+        m.round = 4
+        m.begin_turn()
+        self.assertEqual(m.reserves[1], 0)
+
+    def test_population_balance_once_per_month_and_map(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        before = [l.population for l in m.lands]
+        self.assertTrue(all(n > 0 for n in before))
+        m.end_turn()
+        self.assertEqual([l.population for l in m.lands], before)
+        m.end_turn()
+        self.assertEqual(m.month, 2)
+        self.assertEqual(sum(l.migration for l in m.lands), 0)
+        self.assertTrue(any(l.migration for l in m.lands))
+        self.assertEqual(m.population_total(), sum(before) + sum(l.births-l.deaths for l in m.lands))
+        for i, land in enumerate(m.lands):
+            self.assertEqual(land.population, before[i]+land.births-land.deaths+land.migration)
+        for a, b in m.crossings:
+            self.assertNotIn(b, m.migration_links[a])
+        self.click(g.map_modes["人口"].center)
+        g.hover_land = 0
+        g.draw_map()
+        self.assertEqual(g.map_mode, "人口")
+        self.assertEqual(g.terrain_surface.get_at(g.terrain_point(m.lands[0].center))[:3],
+                         self.world["population_color"](m.lands[0].population))
+        g.zoom_map(self.world["MAP_VIEW"].center, 4)
+        g.draw_map()
+
+    def test_population_geography_capture_and_radiation(self):
+        m = self.world["Match"]()
+        m.start(0)
+        land = next(l for l in m.lands if l.owner == 2)
+        capacity = self.world["settlement_capacity"]
+        inland = capacity(land, 30, 700, False, False)
+        self.assertGreater(capacity(land, 30, 700, True, False), inland)
+        self.assertLess(capacity(land, 75, 700, False, False), inland)
+        original = m.population_total()
+        residents = land.population
+        m.capture(land)
+        self.assertEqual(m.population_total(), original)
+        self.assertEqual(m.population_total(1), residents + m.lands[0].population)
+        self.assertEqual(m.population_total(2), 0)
+        self.assertGreater(land.unrest_until, m.round)
+        m.lands[0].has_reactor = True
+        m.force_run[1] = True
+        m.run_reactors()
+        for _ in range(3):
+            m.update_population()
+            self.assertTrue(all(m.lands[i].population == 0 for i in m.lands[0].neighbors))
+            m.round += 1
+
+    def test_rivers_reach_coast_without_sea_routes_or_cycles(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        order, receivers, borders, shores = self.world["drainage"](m.lands)
+        self.assertEqual(len(order), len(m.lands))
+        self.assertTrue(m.rivers)
+        sea_routes = {frozenset(pair) for pair in m.crossings}
+        for index, river in m.rivers.items():
+            self.assertEqual(len(river.flow), 12)
+            self.assertGreaterEqual(min(river.flow), 0)
+            self.assertEqual(river.downstream, receivers[index])
+            j = river.downstream
+            if j is None:
+                self.assertIn(index, shores)
+                self.assertTrue(any(math.dist(a, river.path[-1]) + math.dist(b, river.path[-1])
+                                    <= math.dist(a, b) + 1e-6 for a, b in shores[index]))
+            else:
+                self.assertIn(j, borders[index])
+                self.assertNotIn(frozenset((index, j)), sea_routes)
+                downstream = m.rivers[j]
+                self.assertEqual(river.path[-1], downstream.path[0])
+                self.assertGreater(downstream.catchment, river.catchment)
+                self.assertTrue(all(x <= y for x, y in zip(river.flow, downstream.flow)))
+        self.click(g.map_modes["地形"].center)
+        g.draw_map()
+        self.click(g.mineral_toggle.center)
+        self.assertTrue(g.hide_terrain_minerals)
+        g.draw_map()
+        cache = g.map_cache
+        m.round += 1
+        g.draw_map()
+        self.assertIsNot(g.map_cache, cache)
+        self.assertIsNone(g.selected)
+
+    def test_seasonal_monsoons_and_rain_shadow(self):
+        climate = self.world["monthly_climate"]
+        sea = pygame.Vector2(1, 0)
+        for lat, summer, winter in ((22, 7, 1), (-22, 1, 7)):
+            wet = climate({(0, 0): 50}, (0, 0), lat, summer, sea)
+            dry = climate({(0, 0): 50}, (0, 0), lat, winter, sea)
+            self.assertEqual((wet.wind.belt, dry.wind.belt), ("夏季风", "冬季风"))
+            self.assertLess(wet.wind.dx, 0)
+            self.assertGreater(dry.wind.dx, 0)
+            self.assertGreater(wet.rain, dry.rain)
+        flat = {(0, 0): 100, (-1, 0): 100}
+        blocked = {(0, 0): 100, (-1, 0): 2400}
+        plain = climate(flat, (0, 0), 45, 4, pygame.Vector2())
+        shadow = climate(blocked, (0, 0), 45, 4, pygame.Vector2())
+        self.assertEqual(shadow.slope, "背风雨影区")
+        self.assertLess(shadow.rain, plain.rain)
+
+    def test_climate_page_preserves_map_and_turn(self):
+        self.start_match()
+        g = self.game
+        g.match.start(0)
+        g.started = True
+        g.selected = 0
+        self.click(g.map_modes["地形"].center)
+        camera = g.camera.copy()
+        self.click(g.climate_button.center)
+        self.assertTrue(g.climate_open)
+        g.present_scene()
+        self.assertEqual(g.climate_index, 0)
+        self.click(g.climate_months[6].center)
+        self.click(g.climate_centers[5])
+        g.present_scene()
+        self.assertEqual((g.climate_month, g.climate_index), (7, 5))
+        data = g.match.climate_normals()
+        self.assertEqual(len(data), 1000)
+        self.assertTrue(all(len(row) == 12 and min(v.rain for v in row) >= 0 for row in data))
+        self.click(g.climate_today.center)
+        self.assertEqual(g.climate_month, 1)
+        self.click(g.technology_back_button.center)
+        self.assertFalse(g.climate_open)
+        self.assertEqual((g.selected, g.map_mode, g.match.round, g.camera), (0, "地形", 1, camera))
+
+    def test_world_calendar_and_wind_belts(self):
+        m = self.world["Match"]()
+        m.start(0)
+        self.assertEqual((m.year, m.month), (1, 1))
+        m.end_turn()
+        self.assertEqual((m.year, m.month), (1, 1))
+        for _ in range(23):
+            m.end_turn()
+        self.assertEqual((m.round, m.year, m.month), (13, 2, 1))
+        wind = self.world["prevailing_wind"]
+        for lat, vector in ((75, (-2, 1)), (45, (2, -1)), (15, (-2, 1)),
+                            (-15, (-2, -1)), (-45, (2, 1)), (-75, (-2, -1))):
+            w = wind(lat, 4)
+            self.assertEqual((w.dx, w.dy), vector)
+        self.assertEqual(wind(0, 4).dx, 0)
+        self.assertEqual(wind(5, 7).dx, 0)
+        self.assertEqual(wind(-5, 1).dx, 0)
+        self.assertNotEqual(wind(30, 1).belt, wind(30, 7).belt)
+
+    def test_wind_layer_switch_and_month_refresh(self):
+        self.start_match()
+        g = self.game
+        g.draw_map()
+        original = g.map_cache
+        self.click(g.map_modes["盛行风"].center)
+        g.draw_map()
+        self.assertEqual(g.map_mode, "盛行风")
+        self.assertIsNot(original, g.map_cache)
+        previous = g.map_cache
+        g.match.round += 1
+        g.draw_map()
+        self.assertIsNot(previous, g.map_cache)
+        self.click(g.map_modes["行政"].center)
+        self.assertEqual(g.map_mode, "行政")
+        g.draw_map()
+        self.assertEqual(g.terrain_surface.get_at(g.terrain_point(g.match.lands[0].center))[:3], self.world["WHITE"])
+        self.assertIsNone(g.selected)
+
+    def test_elevation_bands_follow_coast_and_survive_capture(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        self.assertEqual(g.map_mode, "行政")
+        self.click(g.map_modes["地形"].center)
+        self.assertEqual(g.map_mode, "地形")
+        peaks = [land for land in m.lands if land.elevation >= 3000]
+        self.assertTrue(peaks)
+        self.assertTrue(all(m.lands[i].elevation < 200 for route in m.crossings for i in route))
+        self.assertEqual({self.world["elevation_band"](land.elevation) for land in m.lands},
+                         set(range(len(self.world["ELEVATION_BANDS"]))))
+        self.assertEqual(self.world["elevation_color"](3000), (224, 210, 244))
+        self.assertNotEqual(self.world["elevation_color"](2999), self.world["elevation_color"](3000))
+        peak = peaks[0]
+        g.refresh_map_surfaces()
+        position = g.terrain_point(peak.center)
+        self.assertEqual(g.terrain_surface.get_at(position)[:3], self.world["elevation_color"](peak.elevation))
+        height = peak.elevation
+        for point in peak.polygon:
+            interior = tuple(round((a + b) / 2) for a, b in zip(peak.center, point))
+            self.assertEqual(g.terrain_surface.get_at(g.terrain_point(interior))[:3], (224, 210, 244))
+        m.capture(peak)
+        g.refresh_map_surfaces()
+        self.assertEqual(peak.elevation, height)
+        self.assertEqual(g.terrain_surface.get_at(position)[:3], self.world["relief_color"](5, 1))
+
     def test_map_surfaces_are_reused_while_panning_and_update_after_capture(self):
         self.start_match()
         game = self.game
@@ -301,7 +682,9 @@ class CFWorldTests(unittest.TestCase):
         game.present_scene()
         self.click(game.nickname_box.center)
         game.handle_event(pygame.event.Event(pygame.TEXTINPUT, text="新昵称"))
-        with patch.object(pygame.display, "update", wraps=pygame.display.update) as update:
+        # Test nickname invalidation between two scheduled radar frames.
+        with patch.object(pygame.time, "get_ticks", return_value=game.radar_at - 1), \
+                patch.object(pygame.display, "update", wraps=pygame.display.update) as update:
             game.present_updates()
         update.assert_called_once_with([game.nickname_area])
         self.assertFalse(game.scene_dirty)
@@ -382,7 +765,7 @@ class CFWorldTests(unittest.TestCase):
         match.round += 3
         match.begin_turn()
         self.assertEqual(sum(stock), 3 * len(land.minerals))
-        self.assertEqual(match.reserves[1], 5)
+        self.assertEqual(match.reserves[1], min(50000, match.service_limit(1) - match.active_troops(1)))
 
     def test_site_selection_returns_to_buildings_and_cancels_safely(self):
         self.start_match()
@@ -404,6 +787,8 @@ class CFWorldTests(unittest.TestCase):
             self.assertIsNotNone(game.placing)
             self.assertFalse(getattr(game.match.lands[1], flag))
             self.click(point(0))
+            self.assertFalse(getattr(game.match.lands[0], flag))
+            self.click(game.confirm_button.center)
             self.assertTrue(getattr(game.match.lands[0], flag))
             self.assertFalse(any(stock))
             self.assertTrue(game.technology_open)
@@ -431,6 +816,52 @@ class CFWorldTests(unittest.TestCase):
         self.assertIn("兵力升级", game.match.unlocked_technologies(1))
         self.assertTrue(game.technology_open)
 
+    def test_tree_node_details(self):
+        self.start_match()
+        g = self.game
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        for name in g.tree_nodes:
+            self.assertEqual(len(g.tree_info(name, 1)), 4)
+        for name, expected in (("滤水法", "10 万"), ("科学配比", "77.1"), ("盾构机", "16")):
+            pos = g.tree_nodes[name].center
+            g.scene_dirty = False
+            self.click(pos)
+            g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos))
+            self.assertTrue(g.scene_dirty)
+            self.assertEqual(g.tree_detail, name)
+            with patch.object(g, "label", wraps=g.label) as label:
+                g.draw_technology()
+            self.assertTrue(any(expected in str(c.args[0]) for c in label.call_args_list))
+            g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+            self.assertIsNone(g.tree_detail)
+            self.assertTrue(g.technology_open)
+
+    def test_tree_sidebar_and_building_spacing(self):
+        self.start_match()
+        g = self.game
+        self.click(g.technology_button.center)
+        g.draw_technology()
+        for i, rect in enumerate(g.building_names):
+            self.assertFalse(rect.inflate(0, 8).collidelistall(g.building_names[:i]))
+            self.assertLess(rect.bottom, 1024)
+        self.click(g.research_tab.center)
+        view = self.world["TREE_VIEW"]
+        self.assertFalse(view.colliderect(self.world["TREE_DETAILS"]))
+        for button in g.tree_views:
+            self.click(button.center)
+            g.draw_technology()
+            keys = list(self.world["TECH_BRANCHES"])
+            for key in (keys[:5] if button == g.tree_views[0] else keys[5:]):
+                for name in (key, *self.world["TECH_BRANCHES"][key]):
+                    self.assertTrue(view.contains(g.tree_nodes[name]), name)
+        pos = g.tree_nodes["NPPR升级"].center
+        self.click(pos)
+        g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos))
+        g.draw_technology()
+        self.assertEqual(g.tree_detail, "NPPR升级")
+
     def test_tree_drag_zoom_and_names_only(self):
         self.start_match()
         game = self.game
@@ -449,11 +880,70 @@ class CFWorldTests(unittest.TestCase):
             game.draw_technology()
         self.assertEqual(game.camera, camera)
         self.assertLess(game.tree_scale, 1)
-        with patch.object(game, "label", wraps=game.label) as label:
+        with patch.object(game, "draw_tree_detail"), patch.object(game, "label", wraps=game.label) as label:
             game.draw_research()
         names = {call.args[0] for call in label.call_args_list}
         branches = self.world["TECH_BRANCHES"]
         self.assertEqual(names, {"科技", *branches, *(n for group in branches.values() for n in group)})
+
+    def test_bulk_sites_charge_only_after_valid_confirmation(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        m.lands[1].owner = 1
+        cost = self.world["BUILDING_COSTS"]["采矿场"]
+        stock = m.mineral_totals[1]
+        stock[:] = cost
+        self.click(g.technology_button.center)
+        self.click(g.building_names[1].center)
+        self.click(g.panel_confirm.center)
+        for i in (0, 1, 0, 0):
+            x, y = m.lands[i].center
+            self.click((x - g.camera.x, y - g.camera.y + self.world["MAP_VIEW"].top))
+        self.assertEqual(g.marked, {0, 1})
+        g.draw_map()
+        self.click(g.confirm_button.center)
+        self.assertEqual(tuple(stock), cost)
+        self.assertFalse(any(l.has_mining_site for l in m.lands))
+        stock[:] = [2 * n for n in cost]
+        self.click(g.confirm_button.center)
+        self.assertFalse(any(stock))
+        self.assertTrue(all(l.has_mining_site for l in m.lands[:2]))
+        self.assertFalse(g.marked)
+
+    def test_shift_attack_only_moves_marked_sources(self):
+        self.start_match()
+        g = self.game
+        g.started = True
+        lands = g.match.lands
+        target = next(i for i, l in enumerate(lands) if len(l.neighbors) >= 3)
+        lands[target].owner, lands[target].troops = 2, 9
+        a, b, c = sorted(lands[target].neighbors)[:3]
+        for i in (a, b, c):
+            lands[i].owner = 1
+            lands[i].ready = lands[i].troops = 5
+        with patch.object(g, "land_at", side_effect=[a, b, c, c, target]):
+            for mod in [pygame.KMOD_SHIFT] * 4 + [0]:
+                g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1,
+                               pos=self.world["MAP_VIEW"].center, mod=mod))
+        self.assertEqual([lands[i].troops for i in (a, b, c, target)], [0, 0, 5, 10])
+        self.assertFalse(g.marked)
+        self.assertFalse(g.joint_mode)
+
+    def test_rich_adjacent_starts_and_fresh_maps(self):
+        m = self.world["Match"](2)
+        other = self.world["Match"]()
+        self.assertNotEqual([l.polygon for l in m.lands], [l.polygon for l in other.lands])
+        for land in m.lands:
+            land.minerals = (0,)
+        a = next(iter(m.lands[0].neighbors))
+        b = next(i for i in m.lands[a].neighbors if i != 0)
+        for i in (0, a, b):
+            m.lands[i].minerals = tuple(range(10))
+        m.start(0)
+        self.assertEqual({m.lands[a].owner, m.lands[b].owner}, {2, 3})
 
     def test_start_select_and_move_on_map(self):
         self.start_match()
@@ -471,8 +961,10 @@ class CFWorldTests(unittest.TestCase):
         self.assertEqual(game.selected, 0)
         target = next(i for i in game.match.lands[0].neighbors
                       if view.collidepoint(point(i)) and not game.match.lands[i].owner)
+        initial = game.match.lands[0].troops
+        self.assertGreater(initial, 0)
         self.click(point(target))
-        self.assertEqual(game.match.lands[target].troops, 100)
+        self.assertEqual(game.match.lands[target].troops, initial)
         self.assertEqual(game.match.lands[0].troops, 0)
         self.assertIsNone(game.selected)
 
@@ -523,7 +1015,10 @@ class CFWorldTests(unittest.TestCase):
         self.start_match()
         match = self.game.match
         amounts = self.world["mineral_amounts"]
-        for name, count in (("水厂", 5), ("水泥厂", 2), ("混凝土厂", 1), ("制气所", 1), ("电厂", 2)):
+        for i in sorted(match.hydrology[1])[:5]:
+            match.lands[i].owner = 1
+            match.lands[i].has_water_plant = True
+        for name, count in (("水泥厂", 2), ("混凝土厂", 1), ("制气所", 1), ("电厂", 2)):
             match.building_counts[name][1] = count
         stock = match.mineral_totals[1]
         stock[:] = amounts({"镍": 4, "锌": 2, "锰": 3, "硅": 8, "磷": 1, "硫": 1})
@@ -742,6 +1237,306 @@ class CFWorldTests(unittest.TestCase):
         m.begin_turn()
         self.assertEqual(stock, before)
 
+    def test_large_mine_research_and_factory_maintenance(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        land = m.lands[0]
+        land.has_mine = True
+        land.minerals = (0,)
+        m.power_plants[1] = 1
+        m.research[1] = 3.2
+        self.assertTrue(m.research_large_mine(1))
+        land.has_mining_site = True
+        m.research[1] = 3.1
+        self.assertTrue(m.research_large_mine(1))
+        self.assertEqual(m.research[1], 3.1)
+        m.research[1] = 3.2
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        self.click(g.large_mine_button.center)
+        self.assertEqual(m.research[1], 0)
+        m.research[1] = 4
+        self.click(g.large_mine_button.center)
+        self.assertEqual(m.research[1], 4)
+        for factories, power, expected in ((0, 1, 2), (1, 1, 4), (1, 0, 2), (0, 0, 1), (1, 1, 4)):
+            m.building_counts["工厂"][1] = factories
+            m.power_plants[1] = power
+            m.mineral_totals[1][0] = 0
+            m.begin_turn()
+            self.assertEqual(m.mineral_totals[1][0], expected)
+        self.assertFalse(m.large_mine_active(2))
+
+    def test_precision_drill_requires_large_mine_and_additional_factory(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        land = m.lands[0]
+        land.has_mine = land.has_mining_site = True
+        land.minerals = (0,)
+        m.research[1] = 10.3
+        self.assertNotIn("精密钻头", m.unlocked_technologies(1))
+        self.assertTrue(m.research_drill(1))
+        self.assertIsNone(m.research_large_mine(1))
+        self.assertIn("精密钻头", m.unlocked_technologies(1))
+        self.assertTrue(m.research_drill(1))
+        self.assertEqual(m.research[1], 7.1)
+        m.research[1] = 7.2
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        self.click(g.drill_button.center)
+        self.assertEqual(m.research[1], 0)
+        self.assertTrue(m.research_drill(1))
+        for factories, power, expected in ((2, 1, 6), (1, 1, 4), (0, 1, 2), (2, 0, 3)):
+            m.building_counts["工厂"][1] = factories
+            m.power_plants[1] = power
+            m.mineral_totals[1][0] = 0
+            m.begin_turn()
+            self.assertEqual(m.mineral_totals[1][0], expected)
+
+    def test_vtol_research_and_three_factory_maintenance(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        land = m.lands[0]
+        land.has_mine = land.has_mining_site = True
+        land.minerals = (0,)
+        m.research[1] = 20.5
+        self.assertIsNone(m.research_large_mine(1))
+        self.assertNotIn("垂直起降", m.unlocked_technologies(1))
+        self.assertTrue(m.research_vtol(1))
+        self.assertIsNone(m.research_drill(1))
+        self.assertIn("垂直起降", m.unlocked_technologies(1))
+        self.assertTrue(m.research_vtol(1))
+        self.assertEqual(m.research[1], 10.1)
+        m.research[1] = 10.2
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        self.click(g.mining_button.center)
+        self.assertEqual(m.research[1], 0)
+        self.assertTrue(m.research_vtol(1))
+        g.draw_technology()
+        for factories, power, expected in ((3, 1, 8), (2, 1, 6), (1, 1, 4), (0, 1, 2), (3, 0, 4)):
+            m.building_counts["工厂"][1] = factories
+            m.power_plants[1] = power
+            m.mineral_totals[1][0] = 0
+            m.begin_turn()
+            self.assertEqual(m.mineral_totals[1][0], expected)
+
+    def test_connected_veins_requires_three_more_factories_for_full_bonus(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        land = m.lands[0]
+        land.has_mine = land.has_mining_site = True
+        land.minerals = (0,)
+        m.research[1] = 37.9
+        self.assertTrue(m.research_mining(1, 3))
+        for step in range(3):
+            self.assertNotIn("矿脉互通", m.unlocked_technologies(1))
+            self.assertIsNone(m.research_mining(1, step))
+        self.assertIn("矿脉互通", m.unlocked_technologies(1))
+        self.assertTrue(m.research_mining(1, 3))
+        self.assertEqual(m.research[1], 17.3)
+        m.research[1] = 17.4
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        self.click(g.mining_button.center)
+        self.assertEqual(m.research[1], 0)
+        self.assertTrue(m.research_mining(1, 3))
+        g.draw_technology()
+        for factories, power, expected in ((6, 1, 12), (5, 1, 8), (4, 1, 8), (3, 1, 8), (6, 0, 6)):
+            m.building_counts["工厂"][1] = factories
+            m.power_plants[1] = power
+            m.mineral_totals[1][0] = 0
+            m.begin_turn()
+            self.assertEqual(m.mineral_totals[1][0], expected)
+
+    def test_tunnel_boring_machine_cost_and_maintenance(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        land = m.lands[0]
+        land.has_mine = land.has_mining_site = True
+        land.minerals = (0,)
+        m.research[1] = 60.7
+        self.assertTrue(m.research_mining(1, 4))
+        for step in range(4):
+            self.assertNotIn("盾构机", m.unlocked_technologies(1))
+            self.assertIsNone(m.research_mining(1, step))
+        self.assertIn("盾构机", m.unlocked_technologies(1))
+        self.assertTrue(m.research_mining(1, 4))
+        self.assertEqual(m.research[1], 22.7)
+        m.research[1] = 22.8
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        g.draw_technology()
+        self.click(g.mining_button.center)
+        self.assertEqual(m.research[1], 0)
+        self.assertTrue(m.research_mining(1, 4))
+        g.draw_technology()
+        for factories, power, expected in ((16, 1, 18), (15, 1, 12), (6, 1, 12), (16, 0, 9)):
+            m.building_counts["工厂"][1] = factories
+            m.power_plants[1] = power
+            m.mineral_totals[1][0] = 0
+            m.begin_turn()
+            self.assertEqual(m.mineral_totals[1][0], expected)
+
+    def test_power_tech_placement_and_capture(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        river = next(iter(m.rivers))
+        coast = next(i for i in m.hydrology[1] if i not in m.rivers)
+        for i in (river, coast):
+            m.lands[i].owner = 1
+        g.started = True
+        stock = m.mineral_totals[1]
+        stock[:] = [n * 4 for n in self.world["BUILDING_COSTS"]["电厂"]]
+        self.click(g.technology_button.center)
+        self.click(g.building_names[self.world["BUILDINGS"].index("电厂")].center)
+        g.technology_quantity = "2"
+        self.click(g.panel_confirm.center)
+        self.assertEqual(g.placing, "电厂")
+        with patch.object(g, "land_at", side_effect=[coast, river]):
+            for _ in range(2):
+                self.click(self.world["MAP_VIEW"].center)
+        g.draw_map()
+        self.click(g.confirm_button.center)
+        self.assertFalse(any(stock))
+        self.assertEqual(m.power(1), (4, 0))
+        self.click(g.research_tab.center)
+        self.click(g.research_tabs["电厂"].center)
+        for level, (cost, factories, output) in enumerate(((2.4, 1, 8), (3.8, 1, 12),
+                                                           (5.8, 2, 20), (9.2, 5, 30)), 1):
+            m.research[1] = cost
+            m.building_counts["工厂"][1] = factories - 1
+            self.assertTrue(m.research_next(1, "电厂"))
+            self.assertEqual(m.research[1], cost)
+            m.building_counts["工厂"][1] = factories
+            g.draw_technology()
+            self.click(g.mining_button.center)
+            self.assertEqual(m.power_level[1], level)
+            self.assertEqual(m.research[1], 0)
+            self.assertEqual(m.power(1), (output, 0))
+        self.assertTrue(m.research_next(1, "电厂"))
+        m.side = 2
+        m.capture(m.lands[river])
+        self.assertEqual(m.power(1), (10, 0))
+        self.assertEqual(m.power(2), (2, 0))
+        m.lands[river].has_reactor = True
+        m.force_run[2] = True
+        m.run_reactors()
+        self.assertEqual(m.power_plants[1], sum(l.plants for l in m.lands if l.owner == 1))
+
+    def test_smelting_levels_costs_and_recipes(self):
+        self.start_match()
+        g = self.game
+        m = g.match
+        m.start(0)
+        g.started = True
+        stock = m.mineral_totals[1]
+        amounts = self.world["mineral_amounts"]
+        m.smelters[1] = 1
+        m.building_counts["合金厂"][1] = 2
+        m.stainless[1] = 1
+        m.power_plants[1] = 15
+        self.click(g.technology_button.center)
+        self.click(g.research_tab.center)
+        self.click(g.research_tabs["冶炼厂"].center)
+        for cost, factories, labs, bonus in ((1, 1, 0, 1), (3.2, 1, 0, 2), (77.1, 1, 1, 3),
+                                              (10.3, 3, 0, 4), (15.2, 5, 2, 6)):
+            m.research[1] = cost
+            m.building_counts["工厂"][1] = factories - 1
+            self.assertTrue(m.research_next(1, "冶炼厂"))
+            m.building_counts["工厂"][1] = factories
+            if labs:
+                m.building_counts["科技研究所"][1] = labs - 1
+                self.assertTrue(m.research_next(1, "冶炼厂"))
+            m.building_counts["科技研究所"][1] = labs
+            m.research[1] = round(cost - .1, 1)
+            self.assertTrue(m.research_next(1, "冶炼厂"))
+            m.research[1] = cost
+            g.draw_technology()
+            self.click(g.mining_button.center)
+            self.assertEqual(m.research[1], 0)
+            self.assertEqual(m.smelting_bonus(1), bonus)
+            self.assertEqual(m.building_count(1, "工厂"), factories)
+            self.assertEqual(m.building_count(1, "科技研究所"), labs)
+            stock[:] = amounts({"铁": 4, "铝": 4, "铬": 3, "镍": 3 if bonus == 6 else 2})
+            m.begin_turn()
+            self.assertEqual(tuple(stock), amounts({"钢": bonus-1, "铝合金": 4+bonus, "不锈钢": 1+bonus}))
+        stock[:] = amounts({"钢": 2, "铬": 3, "镍": 2})
+        before = stock.copy()
+        m.begin_turn()
+        self.assertEqual(stock, before)
+        self.assertTrue(m.research_next(1, "冶炼厂"))
+        self.assertEqual(m.smelting_bonus(2), 0)
+
+    def test_industrial_production_and_alloy_assignment(self):
+        m = self.world["Match"]()
+        stock = m.mineral_totals[1]
+        stock[:] = [100] * len(stock)
+        for name, count in (("合金厂", 2), ("科技研究所", 1), ("浓缩铀工厂", 1)):
+            self.assertIsNone(m.build(1, None, name, count))
+        self.assertTrue({"合金升级", "技术"} <= m.unlocked_technologies(1))
+        m.power_plants[1] = 12
+        self.assertEqual(m.power(1), (12, 12))
+        m.stainless[1] = 1
+        amounts = self.world["mineral_amounts"]
+        stock[:] = amounts({"铁": 3, "铝": 4, "钢": 2, "铬": 3, "镍": 3, "铀": 2,
+                            "萤石": 4, "液态氦": 3, "液态氮": 2})
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts({"铝合金": 4, "不锈钢": 1, "浓缩铀": 2}))
+        self.assertEqual(m.research[1], .2)
+        m.power_plants[1] = 0
+        m.begin_turn()
+        self.assertEqual(m.research[1], .2)
+
+    def test_reactor_power_shutdown_and_radiation(self):
+        m = self.world["Match"]()
+        site = m.lands[0]
+        site.owner = 1
+        stock = m.mineral_totals[1]
+        stock[:] = self.world["mineral_amounts"]({"混凝土": 7, "铝合金": 4, "浓缩铀": 5, "水": 12})
+        self.assertIsNone(m.build(1, 0, "核电站反应堆"))
+        self.assertIn("NPPR升级", m.unlocked_technologies(1))
+        m.begin_turn()
+        self.assertEqual(m.power(1), (40, 0))
+        self.assertFalse(any(stock))
+        m.begin_turn()
+        self.assertEqual(m.power(1), (0, 0))
+        self.assertTrue(site.has_reactor)
+        target = next(iter(site.neighbors))
+        victim = m.lands[target]
+        victim.owner, victim.troops, victim.has_mine = 2, 9, True
+        site.troops = 5
+        m.force_run[1] = True
+        m.begin_turn()
+        self.assertFalse(site.has_reactor)
+        for i in site.neighbors:
+            land = m.lands[i]
+            self.assertFalse(land.owner or land.troops or land.minerals or land.has_mine)
+            self.assertEqual(land.radiation_until, m.round + 3)
+        for _ in range(3):
+            self.assertIn("辐射", m.move(0, target))
+            m.round += 1
+        self.assertEqual(m.move(0, target), "")
+
     def test_ai_builds_every_building_through_normal_costs(self):
         m = self.world["Match"]()
         m.side = 2
@@ -750,11 +1545,14 @@ class CFWorldTests(unittest.TestCase):
         stock[:] = [200] * len(stock)
         with patch.object(m, "build", wraps=m.build) as build:
             m.play_enemy()
-        self.assertEqual({call.args[2] for call in build.call_args_list}, set(self.world["BUILDINGS"]))
+        self.assertEqual({call.args[2] for call in build.call_args_list}, set(self.world["BUILDINGS"]) - {"运河"})
         expected = [200] * len(stock)
         for name, cost in self.world["BUILDING_COSTS"].items():
             count = m.building_count(2, name)
-            self.assertGreater(count, 0)
+            if name == "运河":
+                self.assertEqual(count, 0)  # Locked before level three.
+            else:
+                self.assertGreater(count, 0)
             expected = [have - count * need for have, need in zip(expected, cost)]
         self.assertEqual(stock, expected)
         supply, demand = m.power(2)
