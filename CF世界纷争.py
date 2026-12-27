@@ -3,7 +3,6 @@ import math
 import os
 import random
 import sys
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -28,8 +27,6 @@ except ModuleNotFoundError as error:
 
 
 WIDTH, HEIGHT = 1920, 1080
-FRAME_RATE = 100
-FRAME_INTERVAL = 1 / FRAME_RATE
 FPS_BADGE = pygame.Rect(WIDTH - 149, 20, 119, 36)
 WHITE = (255, 255, 255)
 BLACK = (22, 24, 28)
@@ -107,21 +104,21 @@ SITE_FLAGS = {"运河": "has_canal", "水厂": "has_water_plant", REACTOR: "has_
 PLACED_BUILDINGS = set(SITE_FLAGS) | {"电厂"}
 BUILDING_COSTS = {
     "矿井": mineral_amounts({}),
-    "采矿场": mineral_amounts({"铁": 2, "铜": 2, "铝": 1, "煤": 2}),
-    "电厂": mineral_amounts({"铁": 3, "铜": 1, "铝": 2, "煤": 1}),
-    "冶炼厂": mineral_amounts({"铁": 4, "铜": 2, "铝": 3, "煤": 3}),
-    "兵营": mineral_amounts({"钢": 2, "铁": 2, "铜": 1, "铝": 3, "煤": 2}),
-    "水厂": mineral_amounts({"钢": 1, "铁": 5, "铜": 1, "铝": 3}),
-    "水泥厂": mineral_amounts({"钢": 4, "铁": 3, "铜": 3, "铝": 3, "煤": 3}),
-    "混凝土厂": mineral_amounts({"钢": 4, "铁": 4, "铜": 2, "铝": 3, "煤": 2}),
-    "制气所": mineral_amounts({"混凝土": 3, "铁": 2}),
-    "液态富集厂": mineral_amounts({"混凝土": 4, "铁": 2, "铝": 3}),
-    "炸药厂": mineral_amounts({"混凝土": 4, "铝": 2}),
-    "合金厂": mineral_amounts({"混凝土": 2,"钢": 4,"铁": 3,"铜": 1}),
-    "工厂": mineral_amounts({"钢": 2,"混凝土": 3,"铁": 2,"铝": 3,"煤": 3}),
-    "科技研究所": mineral_amounts({"钢": 5,"铁": 2,"石油": 2}),
-    "浓缩铀工厂": mineral_amounts({"钢": 2,"混凝土": 3,"铝合金": 3,"铁": 2,"钨": 3}),
-    REACTOR: mineral_amounts({"混凝土": 7,"铝合金": 4}),
+    "采矿场": mineral_amounts({"铁": 3, "铜": 2, "铝": 1, "煤": 1}),
+    "电厂": mineral_amounts({"铁": 3, "铜": 2, "铝": 1, "煤": 1}),
+    "冶炼厂": mineral_amounts({"铁": 5, "铜": 2, "铝": 2, "煤": 3}),
+    "兵营": mineral_amounts({"钢": 3, "铁": 2, "铜": 1, "铝": 2, "煤": 2}),
+    "水厂": mineral_amounts({"钢": 2, "铁": 4, "铜": 2, "铝": 2}),
+    "水泥厂": mineral_amounts({"钢": 4, "铁": 4, "铜": 2, "铝": 2, "煤": 4}),
+    "混凝土厂": mineral_amounts({"钢": 4, "铁": 5, "铜": 2, "铝": 2, "煤": 2}),
+    "制气所": mineral_amounts({"混凝土": 3, "铁": 3}),
+    "液态富集厂": mineral_amounts({"混凝土": 4, "铁": 3, "铝": 3}),
+    "炸药厂": mineral_amounts({"混凝土": 5, "铝": 2}),
+    "合金厂": mineral_amounts({"混凝土": 3, "钢": 5, "铁": 3, "铜": 1}),
+    "工厂": mineral_amounts({"钢": 3, "混凝土": 3, "铁": 2, "铝": 2, "煤": 2}),
+    "科技研究所": mineral_amounts({"钢": 4, "铁": 2, "石油": 2}),
+    "浓缩铀工厂": mineral_amounts({"钢": 3, "混凝土": 4, "铝合金": 3, "铁": 2, "钨": 2}),
+    REACTOR: mineral_amounts({"混凝土": 9, "铝合金": 4}),
     "运河": mineral_amounts({"钢": 1, "混凝土": 10}),
 }
 BUILDINGS = tuple(BUILDING_COSTS)
@@ -156,7 +153,7 @@ def stainless_recipe(bonus):
 
 
 @lru_cache(maxsize=256)
-def mineral_uses(mineral, bonus=0):
+def mineral_uses(mineral, bonus=0, gas_level=0, alloy_level=0):
     """Derive per-building costs and per-batch uses from the game rules."""
     name = MINERALS[mineral]
     lines = []
@@ -169,8 +166,13 @@ def mineral_uses(mineral, bonus=0):
         elif name in inputs:
             if building in ("合金厂", "冶炼厂"):
                 outputs = {item: amount + bonus for item, amount in outputs.items()}
-            products = "、".join(f"{amount}{item}" for item, amount in outputs.items())
+            if building == "制气所":
+                outputs = gas_outputs(gas_level)
+            extra = alloy_bonus(alloy_level, building.split("（")[0])
+            products = "、".join(f"{amount + extra}{item}" for item, amount in outputs.items())
             lines.append(f"{building}每批用 {inputs[name]}{name}，产出 {products}")
+    if alloy_level >= 5 and name in ALLOY_METALS:
+        lines.append("合金厂可用此金属等量补足原料")
     return tuple(lines) or ("可采集入库，当前暂无用途",)
 
 
@@ -203,6 +205,8 @@ class IndustryTech:
     factories: int
     output: int
     labs: int = 0
+    plants: int = 0
+    materials: tuple = ()
 
 
 POWER_TECH = (
@@ -225,18 +229,69 @@ WATER_TECH = (
     IndustryTech("凿井法", 7.4, 7, 5),
     IndustryTech("滤水法", 9.4, 11, 5),
 )
-TECH_LINES = {"采矿场": MINING_TECH, "电厂": POWER_TECH, "冶炼厂": SMELTING_TECH, "水厂": WATER_TECH}
+GAS_TECH = (
+    IndustryTech("勾留法", 3.0, 0, 1),
+    IndustryTech("电离法", 4.0, 2, 1, plants=1),
+    IndustryTech("捕集法", 7.0, 4, 1, plants=2),
+    IndustryTech("抽取法", 14.0, 5, 1, plants=3),
+    IndustryTech("采星法", 27.0, 10, 4, plants=5),
+)
+
+
+def gas_outputs(level):
+    base = RECIPES["制气所"][1]
+    return {gas: amount + sum(t.output for t in GAS_TECH[0 if gas in ("氢", "氮") else 1:level])
+            for gas, amount in base.items()}
+
+
+EXPLOSIVE_TECH = (
+    IndustryTech("黑火药", 1.0, 0, 0),
+    IndustryTech("无烟火药", 4.0, 0, 1),
+    IndustryTech("硅藻土炸药", 10.0, 0, 2),
+    IndustryTech("TNT", 10.0, 1, 4),
+    IndustryTech("加点铀吧", 12.0, 4, 8),
+)
+BOOSTABLE = set(RECIPES) | {"矿井", "采矿场", "水厂", "电厂", REACTOR}
+
+
+def boost_text(level):
+    cost = "5炸药 + 2铀" if level == 5 else "5炸药"
+    return f"每座每回合消耗{cost}，各项产量 +{EXPLOSIVE_TECH[level-1].output}"
+
+
+ALLOY_TECH = (
+    IndustryTech("勾对法", 2.0, 0, 0),
+    IndustryTech("分层式", 4.0, 0, 1),
+    IndustryTech("微控法", 7.0, 1, 2),
+    IndustryTech("贫铀是什么？", 12.0, 3, 0),
+    IndustryTech("更好的合金", 15.0, 0, 0),
+)
+ALLOY_METALS = ("铁", "铜", "铝", "锡", "镍", "钨", "铬", "锌", "锰", "铅", "钢", "铀")
+ALLOY_USERS = {name for name, cost in BUILDING_COSTS.items()
+               if any(cost[MINERAL_INDEX[item]] for item in ("铝合金", "不锈钢"))}
+
+
+def alloy_bonus(level, building):
+    if building == "合金厂":
+        return sum(t.output for t in ALLOY_TECH[:level])
+    return int(level >= 4 and building in ALLOY_USERS)
+
+
+NPPR_TECH = (
+    IndustryTech("原子碰撞", 9.2, 5, 42, labs=5, materials=(("石油", 10),)),
+    IndustryTech("扇形扩散", 15.4, 5, 45, labs=5, materials=(("浓缩铀", 10),)),
+    IndustryTech("裂变反应", 27.8, 10, 50, labs=5, materials=(("铅", 20), ("铀", 20), ("液态氢", 20))),
+    IndustryTech("冷却液升级", 12.2, 15, 55, labs=10, materials=(("液态氧", 30), ("液态氦", 30))),
+    IndustryTech("核聚变", 74.6, 20, 100, labs=10, materials=(("浓缩铀", 50), ("液态氦", 40))),
+)
+
+
+TECH_LINES = {"采矿场": MINING_TECH, "电厂": POWER_TECH, "冶炼厂": SMELTING_TECH, "水厂": WATER_TECH, "制气所": GAS_TECH, "炸药厂": EXPLOSIVE_TECH, "合金厂": ALLOY_TECH, REACTOR: NPPR_TECH}
 
 
 TECH_BRANCHES = {
     **{building: tuple(tech.name for tech in line) for building, line in TECH_LINES.items()},
-    "兵营": ("兵力升级", "进攻", "防御", "通用战力", "运输"),
-    "制气所": ("制气升级",),
     "液态富集厂": ("富集升级",),
-    "炸药厂": ("炸药升级",),
-    "合金厂": ("合金升级",),
-    "科技研究所": ("技术",),
-    REACTOR: ("NPPR升级",),
 }
 TREE_VIEW = pygame.Rect(88, 220, 1212, 816)
 TREE_DETAILS = pygame.Rect(1318, 220, 514, 816)
@@ -730,6 +785,50 @@ def mineral_cluster_position(polygon, center, count, owned):
     return center[0] - width // 2, center[1] - height // 2, 2, 4
 
 
+@lru_cache(maxsize=512)
+def mineral_overlay(local_poly, size, center_px, minerals, icon_limit, placing):
+    clip_rect = pygame.Rect((0, 0), size)
+    count = len(minerals)
+    mask_surface = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
+    pygame.draw.polygon(mask_surface, (255,255,255,255), local_poly)
+    polygon_mask = pygame.mask.from_surface(mask_surface)
+    best = None
+    for icon_size in range(max(3, icon_limit), 1, -1):
+        for rows in range(min(5, count), 1, -1):
+            width, height = mineral_cluster_size(count, rows, icon_size)
+            if width > clip_rect.w or height > clip_rect.h:
+                continue
+            footprint = mineral_cluster_mask((width, height))
+            xs = sorted(range(clip_rect.w-width+1), key=lambda q: abs(q+width/2-(center_px[0])))
+            ys = sorted(range(clip_rect.h-height+1), key=lambda q: abs(q+height/2-(center_px[1])))
+            found = False
+            for yy in ys:
+                for xx in xs:
+                    if polygon_mask.overlap_area(footprint, (xx, yy)) == width*height:
+                        best = (xx, yy, rows, icon_size)
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                break
+        if best:
+            break
+    if best:
+        xx, yy, rows, icon_size = best
+        cluster = mineral_cluster(minerals, rows, icon_size)
+        local = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
+        local.blit(cluster, (xx, yy))
+        local.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
+        if placing:
+            backing = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
+            backing.fill((238,244,250,220))
+            backing.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
+            return local, backing
+        return local, None
+    return None, None
+
+
 def draw_building_icon(surface, center, color=BLACK, *, scale=1):
     x, y = center
     width = round(2 * scale)
@@ -903,7 +1002,7 @@ def monthly_climate(grid, cell, latitude, month, sea):
     slope = "背风雨影区" if barrier > 550 else "迎风坡" if rise > 300 and upstream else "一般地形"
     tropical = math.exp(-((latitude - 7 * season) / 14) ** 2)
     frontal = math.exp(-((abs(latitude - 3 * season) - 49) / 14) ** 2)
-    # Colder air carries less water vapour, especially in polar winter.
+    # Colder air carries less water vapor, especially in polar winter.
     cold = max(0, (abs(latitude) - 45) / 45)
     thermal = 1 - cold * (.48 - .30 * summer)
     moisture = (25 + 180 * tropical + 80 * frontal + 90 * max(0, phase)) * thermal
@@ -999,7 +1098,7 @@ def runoff(series, latitude, elevation):
 
 
 def river_path(start, edges, end):
-    # Meet the neighbouring course exactly on the shared boundary.
+    # Meet the neighboring course exactly on the shared boundary.
     a, b = max(edges, key=lambda pair: math.dist(*pair))
     crossing = pygame.Vector2(a).lerp(b, .5)
     path = [start]
@@ -1097,8 +1196,15 @@ class Match:
         self.power_level = dict.fromkeys(self.reserves, 0)
         self.smelting_level = dict.fromkeys(self.reserves, 0)
         self.water_level = dict.fromkeys(self.reserves, 0)
+        self.nppr_level = dict.fromkeys(self.reserves, 0)
+        self.alloy_level = dict.fromkeys(self.reserves, 0)
+        self.explosive_level = dict.fromkeys(self.reserves, 0)
+        self.boost_enabled = {owner: set() for owner in self.reserves}
+        self.extra_power = dict.fromkeys(self.reserves, 0)
+        self.gas_level = dict.fromkeys(self.reserves, 0)
         self.tech_levels = {"采矿场": self.mining_level, "电厂": self.power_level,
-                            "冶炼厂": self.smelting_level, "水厂": self.water_level}
+                            "冶炼厂": self.smelting_level, "水厂": self.water_level, "制气所": self.gas_level,
+                            "炸药厂": self.explosive_level, "合金厂": self.alloy_level, REACTOR: self.nppr_level}
         self.research = dict.fromkeys(self.reserves, 0)
         self.stainless = dict.fromkeys(self.reserves, 0)
         self.force_run = dict.fromkeys(self.reserves, False)
@@ -1261,6 +1367,11 @@ class Match:
         self.begin_turn()
         return bases[0]
 
+    def reactor_output(self, owner):
+        level = self.nppr_level[owner]
+        base = NPPR_TECH[level - 1].output if level else 40
+        return base + alloy_bonus(self.alloy_level[owner], REACTOR)
+
     def run_reactors(self):
         owner = self.side
         stock = self.mineral_totals[owner]
@@ -1273,7 +1384,7 @@ class Match:
             if stock[fuel] >= 5 and stock[water] >= 12:
                 stock[fuel] -= 5
                 stock[water] -= 12
-                self.nuclear_supply[owner] += 40
+                self.nuclear_supply[owner] += self.reactor_output(owner) + self.boost(REACTOR, 1)
             elif not self.force_run[owner]:
                 self.reactor_notice = "反应堆缺料，已自动停运。"
             else:
@@ -1342,6 +1453,8 @@ class Match:
         tech = line[step]
         if not self.building_count(owner, building):
             return f"请先建造{building}。"
+        if self.power_plants[owner] < tech.plants:
+            return f"研发需要 {tech.plants} 座电厂。"
         if self.building_count(owner, "工厂") < tech.factories:
             return f"研发需要 {tech.factories} 座工厂。"
         if self.building_count(owner, "科技研究所") < tech.labs:
@@ -1352,6 +1465,12 @@ class Match:
                 return f"滤水法要求每块己方领地都有水厂，还缺 {missing} 座。"
         if self.research[owner] < tech.cost:
             return "技术推进不足。"
+        stock = self.mineral_totals[owner]
+        for name, amount in tech.materials:
+            if stock[MINERAL_INDEX[name]] < amount:
+                return f"研发需要 {amount} {name}，当前有 {stock[MINERAL_INDEX[name]]}。"
+        for name, amount in tech.materials:
+            stock[MINERAL_INDEX[name]] -= amount
         self.research[owner] = round(self.research[owner] - tech.cost, 1)
         self.tech_levels[building][owner] += 1
         if building == "电厂":
@@ -1382,8 +1501,24 @@ class Match:
     def research_vtol(self, owner):
         return self.research_mining(owner, 2)
 
+    def boost(self, building, count):
+        """Pay once per active building and return the total extra output."""
+        owner = self.side
+        level = self.explosive_level[owner]
+        if level < 2 or count <= 0 or building not in self.boost_enabled[owner]:
+            return 0
+        stock = self.mineral_totals[owner]
+        explosive, uranium = MINERAL_INDEX["炸药"], MINERAL_INDEX["铀"]
+        paid = min(count, stock[explosive] // 5)
+        if level == 5:
+            paid = min(paid, stock[uranium] // 2)
+            stock[uranium] -= paid * 2
+        stock[explosive] -= paid * 5
+        return paid * EXPLOSIVE_TECH[level-1].output
+
     def begin_turn(self):
         minerals = self.mineral_totals[self.side]
+        self.extra_power[self.side] = self.boost("电厂", self.power_plants[self.side])
         self.run_reactors()
         self.update_overload(self.side)
         electricity = 0 if self.power_stopped(self.side) else self.power(self.side)[0]
@@ -1397,6 +1532,8 @@ class Match:
                     electricity -= 1
                 if land.has_mine:
                     amount = yield_per_building * (2 if powered else 1)
+                    if land.minerals:
+                        amount += self.boost("矿井", 1) + self.boost("采矿场", int(powered))
                     for mineral in land.minerals:
                         minerals[mineral] += amount
                 if land.has_water_plant and self.water_level[self.side] >= 5:
@@ -1413,7 +1550,11 @@ class Match:
         water = MINERAL_INDEX["水"]
         plants = self.building_count(self.side, "水厂")
         room = max(0, plants * 50 - minerals[water])
-        minerals[water] += min(room, self.water_output(self.side) * plants)
+        normal = min(room, self.water_output(self.side) * plants)
+        level = self.explosive_level[self.side]
+        rate = EXPLOSIVE_TECH[level - 1].output if level >= 2 else 1
+        useful = min(plants, (room - normal + rate - 1) // rate)
+        minerals[water] += min(room, normal + self.boost("水厂", useful))
 
         bonus = self.smelting_bonus(self.side)
         for building, (inputs, outputs, watts) in RECIPES.items():
@@ -1425,30 +1566,56 @@ class Match:
                 continue
             if building == "液态富集厂":
                 # 每座共用一份电力配额，四种气体分别结算。
+                active = min(count, max(minerals[MINERAL_INDEX[g]] for g in GASES))
+                boosted = self.boost(building, active) // rate
                 for gas, liquid in zip(GASES, LIQUIDS):
                     amount = min(count, minerals[MINERAL_INDEX[gas]])
                     minerals[MINERAL_INDEX[gas]] -= amount
-                    minerals[MINERAL_INDEX[liquid]] += amount
+                    minerals[MINERAL_INDEX[liquid]] += amount + min(amount, boosted) * rate
                 continue
             if building == "科技研究所":
-                self.research[self.side] = round(self.research[self.side] + count * .2, 1)
+                self.research[self.side] = round(self.research[self.side] + count * .2 + self.boost(building, count), 1)
                 continue
             if building == "合金厂":
                 steel = min(count, self.stainless[self.side])
                 steel_inputs, steel_outputs, _ = stainless_recipe(bonus)
-                self.process(minerals, steel, steel_inputs, steel_outputs)
+                self.process(building, minerals, steel, steel_inputs, steel_outputs)
                 count -= steel
             if building in ("冶炼厂", "合金厂"):
                 outputs = {name: amount + bonus for name, amount in outputs.items()}
-            self.process(minerals, count, inputs, outputs)
+            if building == "制气所":
+                outputs = gas_outputs(self.gas_level[self.side])
+            self.process(building, minerals, count, inputs, outputs)
 
-    @staticmethod
-    def process(minerals, count, inputs, outputs):
-        batches = min(count, *(minerals[MINERAL_INDEX[name]] // amount for name, amount in inputs.items()))
-        for name, amount in inputs.items():
-            minerals[MINERAL_INDEX[name]] -= batches * amount
+    def process(self, building, minerals, count, inputs, outputs):
+        level = self.alloy_level[self.side]
+        if building == "合金厂" and level >= 5:
+            # Reserve complete batches only, using the usual ingredients first.
+            size = sum(inputs.values())
+            batches = min(count, sum(minerals[MINERAL_INDEX[m]] for m in ALLOY_METALS) // size)
+            remaining = batches * size
+            for metal, amount in inputs.items():
+                i = MINERAL_INDEX[metal]
+                used = min(minerals[i], amount * batches)
+                minerals[i] -= used
+                remaining -= used
+            for metal in ALLOY_METALS:
+                if not remaining:
+                    break
+                i = MINERAL_INDEX[metal]
+                used = min(minerals[i], remaining)
+                minerals[i] -= used
+                remaining -= used
+        else:
+            batches = min(count, *(minerals[MINERAL_INDEX[name]] // amount for name, amount in inputs.items()))
+            for name, amount in inputs.items():
+                minerals[MINERAL_INDEX[name]] -= batches * amount
+        extra_per_batch = alloy_bonus(level, building)
+        extra = self.boost(building, batches)
         for name, amount in outputs.items():
-            minerals[MINERAL_INDEX[name]] += batches * amount
+            minerals[MINERAL_INDEX[name]] += batches * (amount + extra_per_batch) + extra
+
+
     def water_capacity(self, owner):
         return self.building_count(owner, "水厂") * 50
 
@@ -1459,7 +1626,7 @@ class Match:
 
     def power(self, owner):
         base = self.plant_output(owner)
-        supply = self.power_plants[owner] * base + self.nuclear_supply[owner]
+        supply = self.power_plants[owner] * base + self.nuclear_supply[owner] + self.extra_power[owner]
         if self.power_level[owner] == 4:
             river_plants = sum(self.lands[i].plants for i in self.rivers if self.lands[i].owner == owner)
             supply += river_plants * (self.plant_output(owner, True) - base)
@@ -1678,19 +1845,27 @@ class Match:
             return
         # Two cement plants feed one concrete plant. Three gas lines supply
         # enough liquid helium for one explosives plant per turn.
-        lines = min(3, 1 + len(owned) // 100)
+        lines = min(4, 1 + len(owned) // 10)
         requirements = [line[self.tech_levels[name][owner]] for name, line in TECH_LINES.items()
-                        if name != "采矿场" and self.tech_levels[name][owner] < len(line)]
+                        if name != "采矿场" and self.tech_levels[name][owner] < len(line)
+                        and (name != REACTOR or self.building_count(owner, REACTOR))]
         factories = max([mining_factories(self.mining_level[owner] + 1)] + [t.factories for t in requirements])
-        labs = max([1] + [t.labs for t in requirements])
+        labs = max([min(10, 1 + len(owned) // 6)] + [t.labs for t in requirements])
         targets = (
+            ("冶炼厂", 1), ("科技研究所", 1),
             ("冶炼厂", min(5, 1 + len(owned) // 8)),
-            ("兵营", 1), ("水厂", 3), ("水泥厂", 2), ("混凝土厂", 1),
+            ("水厂", 3), ("水泥厂", 2), ("混凝土厂", 1),
+            ("工厂", 1), ("兵营", 1), ("科技研究所", min(2, labs)),
+            ("科技研究所", labs),
             ("水厂", 3 + (3 * lines + 1) // 2),
             ("制气所", 1), ("液态富集厂", 1), ("炸药厂", 1),
             ("制气所", lines), ("液态富集厂", lines),
-            ("合金厂", 1), ("工厂", factories), ("科技研究所", labs), ("浓缩铀工厂", 1),
+            ("合金厂", 1), ("工厂", factories), ("浓缩铀工厂", 1),
         )
+        # Expand concrete capacity only when water remains for gas production.
+        water = self.building_count(owner, "水厂") * self.water_output(owner)
+        if len(owned) >= 12 and water >= 12 + 3 * lines:
+            targets += (("水泥厂", 4), ("混凝土厂", 2))
         if self.water_level[owner] >= 4:
             targets += (("水厂", len(owned)),)
         # Protect scarce inputs for the first unfinished project while allowing
@@ -1742,12 +1917,19 @@ class Match:
 
     def resource_priorities(self):
         stock = self.mineral_totals[self.side]
-        return [weight * (2 if stock[i] < 8 else 1)
-                for i, weight in enumerate(RESOURCE_WEIGHTS)]
+        weights = [weight * (2 if stock[i] < 8 else 1)
+                   for i, weight in enumerate(RESOURCE_WEIGHTS)]
+        # Missing local deposits matter more than an extra copy of a common ore.
+        available = {m for land in self.lands if land.owner == self.side for m in land.minerals}
+        for name in ("铁", "铜", "铝", "煤", "石油", "硅"):
+            i = MINERAL_INDEX[name]
+            if i not in available:
+                weights[i] += 60 if name in ("铁", "铜", "铝", "煤") else 35
+        return weights
 
     def reinforce_front(self, fronts):
         owner = self.side
-        # Neighbours with large armies or several attack routes need a garrison.
+        # Neighbors with large armies or several attack routes need a garrison.
         def threat(i):
             enemies = [self.lands[j].troops for j in self.lands[i].neighbors
                        if self.lands[j].owner not in (0, owner)]
@@ -1784,7 +1966,7 @@ class Match:
             elif self.reserves[owner]:
                 self.deploy(owner, min(owned, key=distance.get), self.reserves[owner])
 
-            # Combine armies only when no individual neighbour can win.
+            # Combine armies only when no individual neighbor can win.
             for target in sorted(targets, key=lambda i: self.lands[i].troops):
                 sources = self.attack_sources(target)
                 if len(sources) < 2:
@@ -1794,23 +1976,47 @@ class Match:
                 if max(troops) < minimum <= sum(troops):
                     self.joint_attack(target)
             weights = self.resource_priorities()
+            need_water = self.water_level[owner] < 4 and sum(self.by_water(i) for i in owned) < 5
             for i in sorted(owned, key=lambda i: -self.lands[i].ready):
                 if self.lands[i].ready:
-                    self.expand_from(i, distance, weights)
+                    self.expand_from(i, distance, weights, need_water)
         # Newly captured territories can receive a mine before ending the turn.
         self.develop_economy()
-        for building in ("电厂", "水厂", "冶炼厂", "采矿场"):
-            step = self.tech_levels[building][owner]
-            if building == "采矿场" and self.building_count(owner, "工厂") < mining_factories(step + 1):
-                continue
-            self.research_next(owner, building)
+        self.develop_technology()
 
-    def expand_from(self, index, distance, weights):
+    def develop_technology(self):
+        owner = self.side
+        factories = self.building_count(owner, "工厂")
+        # Save for the first power and mining upgrades instead of spending
+        # every point on the cheapest available branch.
+        for building in ("电厂", "采矿场", "冶炼厂", "水厂", "制气所", "合金厂", "炸药厂", REACTOR):
+            step = self.tech_levels[building][owner]
+            if step >= len(TECH_LINES[building]) or not self.building_count(owner, building):
+                continue
+            if building == "采矿场" and factories < mining_factories(step + 1):
+                continue
+            if step == 0 and building in ("电厂", "采矿场") and factories:
+                if self.research[owner] < TECH_LINES[building][step].cost:
+                    break
+            self.research_next(owner, building)
+        # Spend surplus explosives on research while protecting fuel stocks.
+        enabled = self.boost_enabled[owner]
+        stock = self.mineral_totals[owner]
+        level = self.explosive_level[owner]
+        if level >= 2 and stock[MINERAL_INDEX["炸药"]] >= 5 and (
+                level < 5 or stock[MINERAL_INDEX["铀"]] >= 6):
+            enabled.add("科技研究所")
+        else:
+            enabled.discard("科技研究所")
+
+    def expand_from(self, index, distance, weights, need_water=False):
         land = self.lands[index]
         candidates = [i for i in land.neighbors if self.lands[i].owner != self.side and self.lands[i].radiation_until <= self.round]
         def priority(i):
             target = self.lands[i]
             resources = sum(weights[m] for m in target.minerals)
+            if need_water and self.by_water(i):
+                resources += 50
             return (not target.owner, distance[i], -resources, target.troops, i)
 
         remaining = land.ready
@@ -2044,7 +2250,7 @@ class Game:
     building_tab = pygame.Rect(88, 135, 298, 48)
     power_tab = pygame.Rect(400, 135, 142, 48)
     troops_tab = pygame.Rect(556, 135, 142, 48)
-    research_tabs = {name: pygame.Rect(883 + 130*i, 135, 118, 48)
+    research_tabs = {name: pygame.Rect(861 + 89*i, 135, 85, 48)
                      for i, name in enumerate(TECH_LINES)}
     mining_button = large_mine_button = drill_button = pygame.Rect(1580, 135, 252, 48)
     research_tab = pygame.Rect(712, 135, 142, 48)
@@ -2055,6 +2261,7 @@ class Game:
     technology_back_button = pygame.Rect(1656, 54, 176, 48)
     building_names = tuple(pygame.Rect(96 + (row // 9) * 880, CONSTRUCTION_ROW_TOP + 4 + (row % 9) * CONSTRUCTION_ROW_STEP, 165, 38)
                            for row in range(len(BUILDINGS)))
+    panel_boost = pygame.Rect(804, 345, 554, 54)
     panel_confirm = pygame.Rect(968, 610, 260, 54)
     panel_cancel = pygame.Rect(700, 610, 226, 54)
     watch_stats_button = pygame.Rect(1510, 1025, 160, 42)
@@ -2347,7 +2554,7 @@ class Game:
         scale = self.tree_scale
         inset = TREE_VIEW.inflate(-120, -90)
         self.tree_offset.update(
-            max(inset.left - 7.5 * TREE_PITCH * scale, min(inset.right + 2.5 * TREE_PITCH * scale, offset.x)),
+            max(inset.left - (len(TECH_BRANCHES) - 3) * TREE_PITCH * scale, min(inset.right + 2 * TREE_PITCH * scale, offset.x)),
             max(inset.top - 75 * scale, min(inset.bottom + 112 * scale, offset.y)))
         self.scene_dirty = True
 
@@ -2365,7 +2572,7 @@ class Game:
         done = step == len(line)
         tech = line[-1 if done else step]
         for key, rect in self.research_tabs.items():
-            title = {"采矿场": "采矿", "电厂": "电力", "冶炼厂": "冶炼", "水厂": "蓄水"}[key]
+            title = {"采矿场": "采矿", "电厂": "电力", "冶炼厂": "冶炼", "水厂": "蓄水", "制气所": "制气", "炸药厂": "炸药", "合金厂": "合金", REACTOR: "核电"}[key]
             self.interface_button(rect, f"{title} {m.tech_levels[key][PLAYER]}/{len(TECH_LINES[key])}",
                                   primary=branch == key, size=18)
         requirement, effect = self.tech_description(branch, min(step, len(line)-1), PLAYER)
@@ -2386,12 +2593,28 @@ class Game:
             requirement += f"    维持工厂 {factories}/{mining_factories(step+1)}"
             effect = f"矿井与通电采矿场各 +{tech.bonus}，本级需 {tech.factories} 座工厂维持。"
         else:
-            requirement += f"    工厂 {factories}/{tech.factories}"
+            if tech.plants:
+                requirement += f"    电厂 {m.power_plants[owner]}/{tech.plants}"
+            if tech.factories:
+                requirement += f"    工厂 {factories}/{tech.factories}"
             if tech.labs:
                 requirement += f"    科技研究所 {labs}/{tech.labs}"
-            if branch == "电厂":
+            if branch == REACTOR:
+                requirement += "    消耗 " + "、".join(f"{amount}{name}" for name, amount in tech.materials)
+                effect = f"每座正常运转的反应堆每回合基础发电量提升至 {tech.output} 电。"
+            elif branch == "电厂":
                 effect = ("沿河电厂每座发电 10，其他地块每座 5。" if tech == POWER_TECH[-1]
                           else f"每座普通电厂每回合发电 {tech.output}。")
+            elif branch == "合金厂":
+                effect = ("解锁分层式研究。", "铝合金和不锈钢每批各 +1。", "铝合金和不锈钢每批再 +2。",
+                          "建造需要合金的建筑产量 +1，包括浓缩铀工厂和核电站反应堆。",
+                          "合金厂缺料时自动用其他金属等量补足，优先使用原配方。")[step]
+            elif branch == "炸药厂":
+                effect = ("解锁无烟火药研究。" if step == 0 else
+                          boost_text(step + 1) + "。在建筑详情中按类型开启，库存不足时正常生产。")
+            elif branch == "制气所":
+                gases = "氢、氮" if step == 0 else "所有气体"
+                effect = f"每座制气所每批{gases}产量各 +{tech.output}。"
             elif branch == "水厂":
                 effect = (f"每座水厂每回合产水 {tech.output}。" if step < 3 else
                           "所有己方地块均可建造水厂。" if step == 3 else
@@ -2417,14 +2640,9 @@ class Game:
                     "关联科技  " + "、".join(TECH_BRANCHES[name]), "在矿物与建筑页面选择地块建造。")
         branch = next(key for key, names in TECH_BRANCHES.items() if name in names)
         if branch not in TECH_LINES:
-            info = {"技术": "每座通电研究所每回合提供 0.2 技术推进，消耗 5 电。",
-                    "合金升级": "合金厂可切换铝合金和不锈钢配方，产量受冶炼科技加成。",
-                    "NPPR升级": "反应堆每回合消耗 5 浓缩铀和 12 水，提供 40 电。",
-                    "制气升级": "制气所生产气体，每座每回合需要 2 电。",
-                    "富集升级": "每回合可将氢、氧、氮、氦各液化 1 份，消耗 2 电。",
-                    "炸药升级": "炸药厂使用原料生产炸药。"}
             return ("已解锁" if m.building_count(owner, branch) else "未解锁",
-                    f"解锁建筑  {branch}", info.get(name, f"兵营的{name}方向。"), "该节点暂无独立研发项目。")
+                    f"解锁建筑  {branch}", "每回合可将氢、氧、氮、氦各液化 1 份，消耗 2 电。",
+                    "该节点暂无独立研发项目。")
         step = TECH_BRANCHES[branch].index(name)
         level = m.tech_levels[branch][owner]
         status = "已研发" if level > step else "下一项" if level == step else "未解锁"
@@ -2465,7 +2683,7 @@ class Game:
                 self.label(line, (x, y), 22, UI_TEXT)
                 y += 33
             y += 12
-        for rect, title in zip(self.tree_views, ("工业与兵力", "生产与能源")):
+        for rect, title in zip(self.tree_views, ("基础工业", "生产与能源")):
             self.interface_button(rect, title, size=20)
 
     def draw_research(self):
@@ -2489,25 +2707,16 @@ class Game:
         # Draw unlocked paths last so shared lines stay highlighted.
         branches = sorted(enumerate(TECH_BRANCHES.items()), key=lambda item: item[1][1][0] in unlocked)
         for column, (building, names) in branches:
-            x = (column - 2.5) * TREE_PITCH
+            x = (column - 2) * TREE_PITCH
             active = names[0] in unlocked
             branch((0, -345), (x, -232), active)
             first = (x, -116)
             branch((x, -232), first, active)
             nodes.extend([(building, (x, -232), active), (names[0], first, active)])
             for i, name in enumerate(names[1:]):
-                if building in TECH_LINES:
-                    origin = (x, first[1] + i * 116)
-                    target = (x, origin[1] + 116)
-                    branch(origin, target, name in unlocked)
-                else:
-                    # Route sibling branches through the gap between columns.
-                    spine = x + TREE_PITCH / 2
-                    target = (x + (i % 2) * TREE_PITCH, 116 + (i // 2) * 232)
-                    route = [first, (x, -46), (spine, -46), (spine, target[1]-70),
-                             (target[0], target[1]-70), target]
-                    pygame.draw.lines(self.screen, UI_ACCENT if name in unlocked else UI_BORDER,
-                                      False, [point(*p) for p in route], max(1, round(2*scale)))
+                origin = (x, first[1] + i * 116)
+                target = (x, origin[1] + 116)
+                branch(origin, target, name in unlocked)
                 nodes.append((name, target, name in unlocked))
         owner = self.watch_owner if self.spectating else PLAYER
         completed = {tech.name for key, line in TECH_LINES.items()
@@ -2556,6 +2765,9 @@ class Game:
         water = self.match.mineral_totals[PLAYER][MINERAL_INDEX["水"]]
         output = self.match.mining_output(PLAYER)
         bonus = self.match.smelting_bonus(PLAYER)
+        level = self.match.alloy_level[PLAYER]
+        alloy = bonus + alloy_bonus(level, "合金厂")
+        nuclear = self.match.reactor_output(PLAYER)
         nickel = stainless_recipe(bonus)[0]["镍"]
         base = self.match.plant_output(PLAYER)
         river = self.match.plant_output(PLAYER, True)
@@ -2565,35 +2777,38 @@ class Game:
             "矿井": f"每回合开采本地每种矿物各 {output} 份，每块领地限一座",
             "采矿场": f"有矿井且供电时每种矿物额外 +{output} · 用电 1 · 解锁大矿井研发",
             "电厂": f"每座每回合发电 {base} · 沿河 {river} · 解锁磁能反应炉研发",
-            "兵营": "解锁兵力升级",
+            "兵营": "兵力驻训设施",
             "水厂": f"{water_rule}，每块一座 · 每回合 +{self.match.water_output(PLAYER)} 水 · 每座容量 50 · 共享 {water}/{self.match.water_capacity(PLAYER)} · 解锁拦坝法",
         }
         for name, (inputs, outputs, watts) in RECIPES.items():
             if name == "液态富集厂":
                 details[name] = "每回合氢、氧、氮、氦各液化 1 份 · 耗电 2 · 解锁富集升级"
                 continue
+            if name == "制气所":
+                outputs = gas_outputs(self.match.gas_level[PLAYER])
             source = " ".join(f"{amount}{item}" for item, amount in inputs.items())
-            result = " ".join(f"{amount + (bonus if name == '冶炼厂' else 0)}{item}" for item, amount in outputs.items())
+            result = " ".join(f"{amount + (bonus if name == '冶炼厂' else 0) + alloy_bonus(level, name)}{item}" for item, amount in outputs.items())
             details[name] = f"每回合 {source} → {result}"
             if watts:
                 details[name] += f" · 耗电 {watts}"
             if name in TECH_BRANCHES:
                 details[name] += f" · 解锁{TECH_BRANCHES[name][0]}"
         details.update({
-            "合金厂": f"3铁 4铝 → {4+bonus}铝合金 或 2钢 3铬 {nickel}镍 → {1+bonus}不锈钢 · 耗电 2 · 解锁合金升级",
+            "合金厂": f"3铁 4铝 → {4+alloy}铝合金 或 2钢 3铬 {nickel}镍 → {1+alloy}不锈钢 · 耗电 2"
+                   + (" · 缺料时自动用其他金属补足" if level >= 5 else " · 解锁勾对法"),
             "工厂": "前三项采矿科技各需 1 座工厂，矿脉互通需 3 座，盾构机需 10 座，共 16 座",
-            "科技研究所": f"每回合技术推进 +0.2 · 耗电 5 · 解锁技术 · 当前 {self.match.research[PLAYER]:.1f}",
-            REACTOR: "5浓缩铀 12水 → 40电 · 解锁NPPR升级 · 熔毁清空邻地并造成3回合辐射",
+            "科技研究所": f"每回合技术推进 +0.2 · 耗电 5 · 当前 {self.match.research[PLAYER]:.1f}",
+            REACTOR: f"5浓缩铀 12水 → {nuclear}电 · 解锁NPPR升级 · 熔毁清空邻地并造成3回合辐射",
         })
         summaries = {
-            "合金厂": f"每批产出 {4+bonus} 铝合金或 {1+bonus} 不锈钢 · 耗电 2",
+            "合金厂": f"每批产出 {4+alloy} 铝合金或 {1+alloy} 不锈钢 · 耗电 2",
             "液态富集厂": "每回合液化氢、氧、氮、氦各 1 份 · 耗电 2",
             "运河": "需引渠发 · 开挖后可建水厂 · 每块限一次",
             "冶炼厂": f"每批 1 铁 → {1+bonus} 钢 · 耗电 1 · 解锁冶炼科技",
             "水厂": f"每回合 +{self.match.water_output(PLAYER)} 水 · 容量 50 · 共享 {water}/{self.match.water_capacity(PLAYER)} · 每块限一座",
             "工厂": "满足科技研发条件，维持采矿科技运转",
             "制气所": "生产氢、氧、氮和氦 · 耗电 2 · 解锁制气升级",
-            REACTOR: "5 浓缩铀 + 12 水 → 40 电 · 熔毁后辐射持续 3 回合",
+            REACTOR: f"5 浓缩铀 + 12 水 → {nuclear} 电 · 熔毁后辐射持续 3 回合",
         }
         for name, button in zip(BUILDINGS, self.building_names):
             x, y = button.x, button.y - 4
@@ -2601,7 +2816,8 @@ class Game:
             self.interface_button(button, name, size=21)
             self.label(f"× {self.match.building_count(PLAYER, name)}", (x+178, y+11), 21, UI_ACCENT)
             self.label(format_minerals(BUILDING_COSTS[name]) or "免费", (x+252, y), 19, UI_TEXT, max_width=596)
-            self.label(summaries.get(name, details[name]), (x+252, y+23), 19, UI_MUTED, max_width=596)
+            status = "增产已开 · " if name in self.match.boost_enabled[PLAYER] else ""
+            self.label(status + summaries.get(name, details[name]), (x+252, y+23), 19, UI_MUTED, max_width=596)
         self.label(self.building_notice, (112, 1039), 22, UI_ACCENT)
         name = self.panel_building
         if not name:
@@ -2612,9 +2828,21 @@ class Game:
         self.screen.blit(shade, (0, 0))
         self.interface_panel(pygame.Rect(510, 322, 900, 420), border=UI_ACCENT)
         self.label(name, (564, 357), 36, UI_TEXT, style="bold")
+        level = self.match.explosive_level[PLAYER]
+        if name in BOOSTABLE and level >= 2:
+            active = name in self.match.boost_enabled[PLAYER]
+            self.interface_button(self.panel_boost, ("增产已开  " if active else "增产已关  ") + boost_text(level),
+                                  primary=active, size=18)
         self.label(details[name], (564, 422), 22, UI_MUTED, max_width=790)
-        self.label("每座所需  " + (format_minerals(BUILDING_COSTS[name]) or "免费"), (564, 478), 22, UI_TEXT)
         local = name in PLACED_BUILDINGS
+        quantity = 1 if local and name != "电厂" else int(self.technology_quantity or "1")
+        total = [n * quantity for n in BUILDING_COSTS[name]]
+        stock = self.match.mineral_totals[PLAYER]
+        missing = format_minerals([max(0, n - have) for n, have in zip(total, stock)])
+        unit = "每块所需" if local else "合计所需"
+        self.label(f"{unit}  {format_minerals(total) or '免费'}", (564, 467), 21, UI_TEXT, max_width=790)
+        if missing:
+            self.label("还缺  " + missing, (564, 501), 19, UI_WARNING, max_width=790)
         hint = "在地图上点选多块己方领地，再确认建造" if local else f"数量  {self.technology_quantity or '1'}    键盘输入数量，默认 1 座"
         if name == "电厂":
             hint = f"每块建造 {self.technology_quantity or 1} 座，键盘输入数量，地图可多选。"
@@ -2724,7 +2952,6 @@ class Game:
             points = remaining_land(land.polygon, land.center, origins, progress)
             if len(points) >= 3:
                 self.unclaimed[i] = owner, points
-        self.map_cache_key = None
 
     def draw_map_terrain(self):
         self.unclaimed = {}
@@ -2737,7 +2964,7 @@ class Game:
         # Keep overlays in the cache only while their game state is unchanged.
         state = tuple((land.troops, land.has_mine, land.has_mining_site, land.has_reactor, land.has_water_plant, land.has_canal, land.plants,
                        land.ready if self.joint_mode else 0) for land in lands if land.owner)
-        key = (camera.size, match.month if self.map_mode != "行政" else None, self.map_mode, self.hide_terrain_minerals, self.placing, self.map_owners, tuple(i for i, l in enumerate(lands) if l.radiation_until > match.round), state, self.selected, frozenset(self.marked), self.started, self.joint_mode, self.split_target, self.split_amount, match.side)
+        key = (camera.size, match.month if self.map_mode != "行政" else None, self.map_mode, self.hide_terrain_minerals, self.placing, self.map_owners, tuple(i for i, l in enumerate(lands) if l.radiation_until > match.round), state, self.selected, frozenset(self.marked), self.started, self.joint_mode, self.split_target, self.split_amount, match.side, self.selected in self.unclaimed)
         if self.map_cache_key != key or not self.cache_area.contains(camera):
             # A bounded buffer allows panning without redrawing the entire world at 4x.
             area = camera.inflate(camera.w // 2, camera.h // 2)
@@ -2746,10 +2973,30 @@ class Game:
             size = round(area.w * sx), round(area.h * sy)
             self.map_cache = self.render_map_area(area, size, sx, sy)
             self.cache_area = area
+            self.advance_layers = {}
             self.map_cache_key = key
         x = round((camera.x - self.cache_area.x) * sx)
         y = round((camera.y - self.cache_area.y) * sy)
         self.map_screen.blit(self.map_cache, (0, 0), (x, y, MAP_VIEW.w, MAP_VIEW.h))
+
+        # Repaint the moving boundary without rebuilding terrain or labels.
+        for i, (owner, points) in self.unclaimed.items():
+            land = lands[i]
+            if not camera.colliderect(land.bounds):
+                continue
+            if i not in self.advance_layers:
+                bounds = land.bounds.inflate(6, 6)
+                rect = pygame.Rect(round((bounds.x - self.cache_area.x) * sx),
+                                   round((bounds.y - self.cache_area.y) * sy),
+                                   round(bounds.w * sx), round(bounds.h * sy)).clip(self.map_cache.get_rect())
+                layer = self.map_cache.subsurface(rect).copy()
+                layer.set_colorkey(self.map_color(land, land.owner))
+                self.advance_layers[i] = rect, layer
+            rect, layer = self.advance_layers[i]
+            polygon = [(round((px - self.cache_area.x) * sx) - x,
+                        round((py - self.cache_area.y) * sy) - y) for px, py in points]
+            pygame.draw.polygon(self.map_screen, self.map_color(land, owner), polygon)
+            self.map_screen.blit(layer, (rect.x - x, rect.y - y))
 
     def render_map_area(self, camera, size_px, sx, sy):
         match = self.match
@@ -2771,12 +3018,6 @@ class Game:
         else:
             area = camera.move(-match.bounds.left, -match.bounds.top)
             surface.blit(self.terrain_surface, (0, 0), area)
-
-        for i, (owner, points) in self.unclaimed.items():
-            if camera.colliderect(lands[i].bounds):
-                fill = self.map_color(lands[i], owner)
-                pygame.draw.polygon(surface, fill, tuple(map(project, points)))
-                pygame.draw.aalines(surface, LAND_BORDER, True, tuple(map(project, lands[i].polygon)))
 
         if self.map_mode == "盛行风":
             # World-anchored arrows move with the sea when the camera pans.
@@ -2857,50 +3098,18 @@ class Game:
                     image = render_text(self.font(round(10 * sx), "regular"), text, color)
                     surface.blit(image, image.get_rect(center=project((x, y))))
             elif land.minerals and not (self.map_mode == "地形" and self.hide_terrain_minerals):
-                count = len(land.minerals)
                 # Find a cluster footprint that fits completely inside the projected polygon.
                 land_poly = [project(point) for point in land.polygon]
                 clip_rect = pygame.Rect(min(p[0] for p in land_poly), min(p[1] for p in land_poly),
                                         max(p[0] for p in land_poly)-min(p[0] for p in land_poly)+1,
                                         max(p[1] for p in land_poly)-min(p[1] for p in land_poly)+1)
-                mask_surface = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-                local_poly = [(px-clip_rect.x, py-clip_rect.y) for px, py in land_poly]
-                pygame.draw.polygon(mask_surface, (255,255,255,255), local_poly)
-                polygon_mask = pygame.mask.from_surface(mask_surface)
-                center_px = project(land.center)
-                best = None
-                for icon_size in range(max(3, round(7*sx)), 1, -1):
-                    for rows in range(min(5, count), 1, -1):
-                        width, height = mineral_cluster_size(count, rows, icon_size)
-                        if width > clip_rect.w or height > clip_rect.h:
-                            continue
-                        footprint = mineral_cluster_mask((width, height))
-                        xs = sorted(range(clip_rect.w-width+1), key=lambda q: abs(q+width/2-(center_px[0]-clip_rect.x)))
-                        ys = sorted(range(clip_rect.h-height+1), key=lambda q: abs(q+height/2-(center_px[1]-clip_rect.y)))
-                        found = False
-                        for yy in ys:
-                            for xx in xs:
-                                if polygon_mask.overlap_area(footprint, (xx, yy)) == width*height:
-                                    best = (xx, yy, rows, icon_size)
-                                    found = True
-                                    break
-                            if found:
-                                break
-                        if found:
-                            break
-                    if best:
-                        break
-                if best:
-                    xx, yy, rows, icon_size = best
-                    cluster = mineral_cluster(land.minerals, rows, icon_size)
-                    local = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-                    local.blit(cluster, (xx, yy))
-                    local.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
-                    if self.placing:
-                        backing = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-                        backing.fill((238,244,250,220))
-                        backing.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
-                        surface.blit(backing, clip_rect.topleft)
+                local_poly = tuple((px - clip_rect.x, py - clip_rect.y) for px, py in land_poly)
+                cx, cy = project(land.center)
+                local, backing = mineral_overlay(local_poly, clip_rect.size, (cx - clip_rect.x, cy - clip_rect.y),
+                                                 tuple(land.minerals), round(7 * sx), bool(self.placing))
+                if backing is not None:
+                    surface.blit(backing, clip_rect.topleft)
+                if local is not None:
                     surface.blit(local, clip_rect.topleft, special_flags=pygame.BLEND_PREMULTIPLIED)
 
             if land.has_mine:
@@ -2963,7 +3172,9 @@ class Game:
             if not land.minerals:
                 details.append("矿物  此地无矿物")
             for mineral in land.minerals:
-                uses = mineral_uses(mineral, self.match.smelting_bonus(owner or self.match.side))
+                faction = owner or self.match.side
+                uses = mineral_uses(mineral, self.match.smelting_bonus(faction),
+                                    self.match.gas_level[faction], self.match.alloy_level[faction])
                 main_uses = []
                 for use in uses:
                     building = next((name for name in BUILDINGS if name in use), None)
@@ -3766,7 +3977,7 @@ class Game:
                 for index, rect in enumerate(self.tree_views):
                     if rect.collidepoint(event.pos):
                         self.reset_tree()
-                        self.tree_offset.x -= index * 5 * TREE_PITCH
+                        self.tree_offset.x -= index * (len(TECH_BRANCHES) - 5) * TREE_PITCH
                         self.scene_dirty = True
                 return
             if event.type == pygame.MOUSEWHEEL:
@@ -3938,7 +4149,10 @@ class Game:
             return
         position = event.pos
         if self.panel_building:
-            if self.panel_cancel.collidepoint(position):
+            if (self.panel_building in BOOSTABLE and self.match.explosive_level[PLAYER] >= 2
+                    and self.panel_boost.collidepoint(position)):
+                self.match.boost_enabled[PLAYER].symmetric_difference_update({self.panel_building})
+            elif self.panel_cancel.collidepoint(position):
                 self.close_panel()
             elif self.panel_confirm.collidepoint(position):
                 self.confirm_panel()
@@ -4103,13 +4317,8 @@ class Game:
             self.start_background_music()
             pygame.key.stop_text_input()
             self.fps_sample_at = pygame.time.get_ticks()
-            next_frame = time.perf_counter()
-            first_event = None
             while self.running:
-                events = pygame.event.get()
-                if first_event is not None and first_event.type != pygame.NOEVENT:
-                    events.insert(0, first_event)
-                for event in events:
+                for event in pygame.event.get():
                     self.handle_event(event)
                     if not self.running:
                         break
@@ -4118,26 +4327,14 @@ class Game:
                 now = pygame.time.get_ticks()
                 self.advance_enemy(now)
                 self.count_frame(now)
-                current = time.perf_counter()
-                if current >= next_frame:
-                    if self.scene_dirty or self.camera_dirty:
-                        self.present_scene()
-                    else:
-                        # Present the cached scene between changes.
-                        self.present_updates(flip=True)
-                        self.fps_frames += 1
-                    if self.match and self.match.advances and self.paused_at is None and not self.technology_open and not self.climate_open:
-                        self.camera_dirty = True
-                    next_frame += FRAME_INTERVAL
-                    if next_frame <= current:
-                        next_frame = current + FRAME_INTERVAL
-
-                remaining = next_frame - time.perf_counter()
-                if remaining <= 0:
-                    first_event = None
-                    continue
-                wait_ms = max(1, round(remaining * 1000))
-                first_event = pygame.event.wait(wait_ms)
+                if self.scene_dirty or self.camera_dirty:
+                    self.present_scene()
+                else:
+                    self.present_updates(flip=True)
+                    self.fps_frames += 1
+                if (self.match and self.match.advances and self.paused_at is None
+                        and not self.technology_open and not self.climate_open):
+                    self.camera_dirty = True
         finally:
             self.save_nickname()
             pygame.quit()

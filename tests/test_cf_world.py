@@ -92,11 +92,11 @@ class CFWorldTests(unittest.TestCase):
         player = self.world["PLAYER"]
         match.lands[0].owner = player
         costs = {
-            "采矿场": (2, 2, 1, 2, 0, "大矿井"),
-            "电厂": (3, 1, 2, 1, 0, "磁能反应炉"),
-            "冶炼厂": (4, 2, 3, 3, 0, "坩埚"),
-            "兵营": (2, 1, 3, 2, 2, "兵力升级"),
-            "水厂": (5, 1, 3, 0, 1, "拦坝法"),
+            "采矿场": (3, 2, 1, 1, 0, "大矿井"),
+            "电厂": (3, 2, 1, 1, 0, "磁能反应炉"),
+            "冶炼厂": (5, 2, 2, 3, 0, "坩埚"),
+            "兵营": (2, 1, 2, 2, 3, None),
+            "水厂": (4, 2, 2, 0, 2, "拦坝法"),
         }
         self.assertEqual(self.world["BUILDINGS"], ("矿井", *costs, "水泥厂", "混凝土厂", "制气所", "液态富集厂", "炸药厂", "合金厂", "工厂", "科技研究所", "浓缩铀工厂", "核电站反应堆", "运河"))
         for name, (iron, copper, aluminum, coal, steel, tech) in costs.items():
@@ -111,7 +111,8 @@ class CFWorldTests(unittest.TestCase):
             stock[0] += 1
             self.assertIsNone(match.build(player, 0, name))
             self.assertFalse(any(stock))
-            self.assertIn(tech, match.unlocked_technologies(player))
+            if tech is not None:
+                self.assertIn(tech, match.unlocked_technologies(player))
         self.game.draw_buildings()
         self.game.draw_research()
 
@@ -234,7 +235,7 @@ class CFWorldTests(unittest.TestCase):
         for land in match.lands[:2]:
             land.owner = player
         self.assertIsNone(match.build(player, [0, 1], "水厂"))
-        self.assertEqual(stock[index["钢"]], 98)
+        self.assertEqual(stock[index["钢"]], 96)
         stock[:] = [0] * len(stock)
         stock[index["铁"]] = 2
         match.begin_turn()
@@ -382,8 +383,10 @@ class CFWorldTests(unittest.TestCase):
             self.assertEqual(match.move(source, target, 1), "")
         with patch.object(pygame.time, "get_ticks", return_value=1000) as ticks:
             game.draw_map()
+            cached = game.map_cache
             ticks.return_value = 1210
             game.draw_map()
+            self.assertIs(game.map_cache, cached)
             self.assertEqual(set(game.unclaimed), set(targets))
             ticks.return_value = 1420
             game.draw_map()
@@ -813,7 +816,8 @@ class CFWorldTests(unittest.TestCase):
         self.assertEqual(game.panel_building, "兵营")
         self.click(game.panel_confirm.center)
         self.assertIsNone(game.panel_building)
-        self.assertIn("兵力升级", game.match.unlocked_technologies(1))
+        self.assertEqual(game.match.building_count(1, "兵营"), 1)
+        self.assertNotIn("兵力升级", game.match.unlocked_technologies(1))
         self.assertTrue(game.technology_open)
 
     def test_tree_node_details(self):
@@ -822,6 +826,7 @@ class CFWorldTests(unittest.TestCase):
         self.click(g.technology_button.center)
         self.click(g.research_tab.center)
         g.draw_technology()
+        self.assertFalse({"科技研究所", "兵营", "技术", "兵力升级"} & g.tree_nodes.keys())
         for name in g.tree_nodes:
             self.assertEqual(len(g.tree_info(name, 1)), 4)
         for name, expected in (("滤水法", "10 万"), ("科学配比", "77.1"), ("盾构机", "16")):
@@ -856,11 +861,11 @@ class CFWorldTests(unittest.TestCase):
             for key in (keys[:5] if button == g.tree_views[0] else keys[5:]):
                 for name in (key, *self.world["TECH_BRANCHES"][key]):
                     self.assertTrue(view.contains(g.tree_nodes[name]), name)
-        pos = g.tree_nodes["NPPR升级"].center
+        pos = g.tree_nodes["原子碰撞"].center
         self.click(pos)
         g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=pos))
         g.draw_technology()
-        self.assertEqual(g.tree_detail, "NPPR升级")
+        self.assertEqual(g.tree_detail, "原子碰撞")
 
     def test_tree_drag_zoom_and_names_only(self):
         self.start_match()
@@ -986,6 +991,17 @@ class CFWorldTests(unittest.TestCase):
             g.draw_map()
             self.assertIsNot(g.map_cache, before)
 
+    def test_uncapped_loop_presents_without_waiting(self):
+        g = self.game
+        events = [[], [], [], [pygame.event.Event(pygame.QUIT)]]
+        with patch.object(g, "start_background_music"), patch.object(g, "save_nickname"), \
+                patch.object(pygame.event, "get", side_effect=events), \
+                patch.object(pygame.event, "wait", side_effect=AssertionError("frame limiter")), \
+                patch.object(pygame.time, "get_ticks", return_value=1000), \
+                patch.object(pygame.display, "flip") as flip:
+            g.run()
+            self.assertEqual(flip.call_count, 3)
+
     def test_idle_ticks_do_not_count_as_frames(self):
         game = self.game
         game.count_frame(1000)
@@ -998,18 +1014,90 @@ class CFWorldTests(unittest.TestCase):
         self.start_match()
         match = self.game.match
         for name, cost in (
-            ("水泥厂", {"钢": 4, "铁": 3, "铜": 3, "铝": 3, "煤": 3}),
-            ("混凝土厂", {"钢": 4, "铁": 4, "铜": 2, "铝": 3, "煤": 2}),
-            ("制气所", {"混凝土": 3, "铁": 2}),
+            ("水泥厂", {"钢": 4, "铁": 4, "铜": 2, "铝": 2, "煤": 4}),
+            ("混凝土厂", {"钢": 4, "铁": 5, "铜": 2, "铝": 2, "煤": 2}),
+            ("制气所", {"混凝土": 3, "铁": 3}),
         ):
             match.mineral_totals[1][:] = self.world["mineral_amounts"](cost)
-            self.assertNotIn("制气升级", match.unlocked_technologies(1))
+            self.assertNotIn("勾留法", match.unlocked_technologies(1))
             self.assertIsNone(match.build(1, None, name))
             self.assertFalse(any(match.mineral_totals[1]))
-        self.assertIn("制气升级", match.unlocked_technologies(1))
+        self.assertIn("勾留法", match.unlocked_technologies(1))
         self.game.panel_building = "制气所"
         self.game.draw_buildings()
         self.game.draw_power()
+
+    def test_explosive_research_and_production(self):
+        self.start_match()
+        m = self.game.match
+        m.building_counts["炸药厂"][1] = 1
+        m.smelters[1] = 2
+        m.power_plants[1] = 2
+        stock = m.mineral_totals[1]
+        amounts = self.world["mineral_amounts"]
+        for cost, factories, extra in ((1, 0, 0), (4, 0, 1), (10, 0, 2), (10, 1, 4), (12, 4, 8)):
+            m.research[1] = cost
+            if factories:
+                self.assertIn("工厂", m.research_next(1, "炸药厂"))
+                m.building_counts["工厂"][1] = factories
+            self.assertIsNone(m.research_next(1, "炸药厂"))
+            self.assertEqual(m.research[1], 0)
+            if extra == 1:
+                g = self.game
+                g.technology_open = True
+                g.technology_section = "矿物与建筑"
+                g.panel_building = "冶炼厂"
+                g.draw_buildings()
+                self.click(g.panel_boost.center)
+                self.assertIn("冶炼厂", m.boost_enabled[1])
+            stock[:] = amounts(dict(铁=2, 炸药=5, 铀=2))
+            m.begin_turn()
+            self.assertEqual(tuple(stock), amounts(dict(钢=2 + extra, 炸药=0 if extra else 5, 铀=0 if extra == 8 else 2)))
+        stock[:] = amounts(dict(铁=2, 炸药=10, 铀=1))
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts(dict(钢=2, 炸药=10, 铀=1)))
+
+    def test_explosive_boost_charges_only_active_gas_plants(self):
+        self.start_match()
+        m = self.game.match
+        m.explosive_level[1] = 4
+        m.boost_enabled[1].add("制气所")
+        m.building_counts["制气所"][1] = 2
+        stock = m.mineral_totals[1]
+        amounts = self.world["mineral_amounts"]
+        inputs = self.world["RECIPES"]["制气所"][0]
+        stock[:] = amounts(dict(inputs, 炸药=10))
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts(dict(inputs, 炸药=10)))
+        m.power_plants[1] = 4
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts(dict(炸药=5, 氢=6, 氮=6, 氧=5, 氦=5)))
+
+    def test_gas_research(self):
+        self.start_match()
+        m = self.game.match
+        m.building_counts["制气所"][1] = 1
+        for cost, plants, factories, hydrogen, oxygen in (
+                (3, 0, 0, 3, 1), (4, 1, 2, 4, 2), (7, 2, 4, 5, 3),
+                (14, 3, 5, 6, 4), (27, 5, 10, 10, 8)):
+            m.research[1] = cost
+            m.power_plants[1] = plants
+            if factories:
+                self.assertIn("工厂", m.research_next(1, "制气所"))
+                m.power_plants[1] -= 1
+                m.building_counts["工厂"][1] = factories
+                self.assertIn("电厂", m.research_next(1, "制气所"))
+                m.power_plants[1] += 1
+            self.assertIsNone(m.research_next(1, "制气所"))
+            self.assertEqual(m.research[1], 0)
+            self.assertEqual(self.world["gas_outputs"](m.gas_level[1]),
+                             dict(氢=hydrogen, 氮=hydrogen, 氧=oxygen, 氦=oxygen))
+
+        inputs = self.world["RECIPES"]["制气所"][0]
+        m.mineral_totals[1][:] = self.world["mineral_amounts"](inputs)
+        m.begin_turn()
+        self.assertEqual(tuple(m.mineral_totals[1]),
+                         self.world["mineral_amounts"](dict(氢=10, 氮=10, 氧=8, 氦=8)))
 
     def test_water_cement_concrete_and_gas_in_one_turn(self):
         self.start_match()
@@ -1063,9 +1151,9 @@ class CFWorldTests(unittest.TestCase):
         with patch.object(game, "label", wraps=game.label) as label:
             game.draw_map()
         labels = {call.args[0] for call in label.call_args_list}
-        self.assertIn("中立", labels)
-        self.assertFalse(any(label.startswith("领地 ") for label in labels))
-        self.assertIn("无建筑", labels)
+        self.assertIn("归属  中立", labels)
+        self.assertIn("领地编号  1", labels)
+        self.assertIn("建筑  无", labels)
         game.handle_event(pygame.event.Event(pygame.WINDOWLEAVE))
         self.assertIsNone(game.hover_land)
 
@@ -1073,7 +1161,7 @@ class CFWorldTests(unittest.TestCase):
         uses = self.world["mineral_uses"]
         index = self.world["MINERAL_INDEX"]
         iron = " ".join(uses(index["铁"]))
-        self.assertIn("制气所 2", iron)
+        self.assertIn("制气所 3", iron)
         self.assertIn("冶炼厂每批用 1铁，产出 1钢", iron)
         self.assertEqual(len(uses(index["硅"])), 2)
         self.assertIn("暂无用途", uses(index["锡"])[0])
@@ -1191,8 +1279,8 @@ class CFWorldTests(unittest.TestCase):
         g = self.game
         m = g.match
         for name, cost, tech in (
-            ("液态富集厂", {"混凝土": 4, "铁": 2, "铝": 3}, "富集升级"),
-            ("炸药厂", {"混凝土": 4, "铝": 2}, "炸药升级"),
+            ("液态富集厂", {"混凝土": 4, "铁": 3, "铝": 3}, "富集升级"),
+            ("炸药厂", {"混凝土": 5, "铝": 2}, "黑火药"),
         ):
             self.assertNotIn(tech, m.unlocked_technologies(1))
             m.mineral_totals[1][:] = self.world["mineral_amounts"](cost)
@@ -1487,13 +1575,96 @@ class CFWorldTests(unittest.TestCase):
         self.assertTrue(m.research_next(1, "冶炼厂"))
         self.assertEqual(m.smelting_bonus(2), 0)
 
+    def test_alloy_upgrade_and_mixed_metals(self):
+        m = self.world["Match"]()
+        amounts = self.world["mineral_amounts"]
+        stock = m.mineral_totals[1]
+        m.building_counts["合金厂"][1] = 2
+        m.power_plants[1] = 4
+        m.stainless[1] = 1
+        for cost, factories, bonus in ((2, 0, 0), (4, 0, 1), (7, 1, 3), (12, 3, 3), (15, 0, 3)):
+            m.research[1] = cost
+            if factories:
+                self.assertIn("工厂", m.research_next(1, "合金厂"))
+            m.building_counts["工厂"][1] = factories
+            self.assertIsNone(m.research_next(1, "合金厂"))
+            self.assertEqual(m.research[1], 0)
+            stock[:] = amounts(dict(铁=3, 铝=4, 钢=2, 铬=3, 镍=2))
+            m.begin_turn()
+            self.assertEqual(tuple(stock), amounts(dict(铝合金=4 + bonus, 不锈钢=1 + bonus)))
+        stock[:] = amounts(dict(铜=8, 锡=6, 煤=5))
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts(dict(铝合金=7, 不锈钢=4, 煤=5)))
+        stock[:] = amounts(dict(铜=6, 煤=5))
+        m.begin_turn()
+        self.assertEqual(tuple(stock), amounts(dict(铜=6, 煤=5)))
+
+    def test_nppr_research_costs_and_supply(self):
+        m = self.world["Match"]()
+        reactor = self.world["REACTOR"]
+        amounts = self.world["mineral_amounts"]
+        stock = m.mineral_totals[1]
+        site = m.lands[0]
+        site.owner = 1
+        site.has_reactor = True
+        for cost, labs, factories, materials, output in (
+                (9.2, 5, 5, dict(石油=10), 42),
+                (15.4, 5, 5, dict(浓缩铀=10), 45),
+                (27.8, 5, 10, dict(铅=20, 铀=20, 液态氢=20), 50),
+                (12.2, 10, 15, dict(液态氧=30, 液态氦=30), 55),
+                (74.6, 10, 20, dict(浓缩铀=50, 液态氦=40), 100)):
+            m.research[1] = cost
+            stock[:] = amounts(materials)
+            m.building_counts["工厂"][1] = factories - 1
+            m.building_counts["科技研究所"][1] = labs - 1
+            self.assertIn("工厂", m.research_next(1, reactor))
+            m.building_counts["工厂"][1] += 1
+            self.assertIn("科技研究所", m.research_next(1, reactor))
+            m.building_counts["科技研究所"][1] += 1
+            last = list(materials)[-1]
+            index = self.world["MINERAL_INDEX"][last]
+            stock[index] -= 1
+            before = stock.copy()
+            self.assertIn(last, m.research_next(1, reactor))
+            self.assertEqual(stock, before)
+            self.assertEqual(m.research[1], cost)
+            stock[index] += 1
+            self.assertIsNone(m.research_next(1, reactor))
+            self.assertFalse(any(stock))
+            self.assertEqual(m.research[1], 0)
+            stock[:] = amounts(dict(浓缩铀=5, 水=12))
+            m.run_reactors()
+            self.assertEqual(m.nuclear_supply[1], output)
+            self.assertFalse(any(stock))
+        self.assertEqual(m.reactor_output(2), 40)
+        m.alloy_level[1] = 4
+        m.explosive_level[1] = 4
+        m.boost_enabled[1].add(reactor)
+        stock[:] = amounts(dict(浓缩铀=5, 水=12, 炸药=5))
+        m.run_reactors()
+        self.assertEqual(m.nuclear_supply[1], 105)
+
+    def test_alloy_user_output(self):
+        m = self.world["Match"]()
+        m.alloy_level[1] = 4
+        m.lands[0].owner = 1
+        m.lands[0].has_reactor = True
+        m.building_counts["浓缩铀工厂"][1] = 1
+        stock = m.mineral_totals[1]
+        amounts = self.world["mineral_amounts"]
+        stock[:] = amounts(dict(self.world["RECIPES"]["浓缩铀工厂"][0], 水=12, 浓缩铀=5))
+        m.begin_turn()
+        self.assertEqual(m.nuclear_supply[1], 41)
+        self.assertEqual(tuple(stock), amounts(dict(浓缩铀=3)))
+
     def test_industrial_production_and_alloy_assignment(self):
         m = self.world["Match"]()
         stock = m.mineral_totals[1]
         stock[:] = [100] * len(stock)
         for name, count in (("合金厂", 2), ("科技研究所", 1), ("浓缩铀工厂", 1)):
             self.assertIsNone(m.build(1, None, name, count))
-        self.assertTrue({"合金升级", "技术"} <= m.unlocked_technologies(1))
+        self.assertIn("勾对法", m.unlocked_technologies(1))
+        self.assertNotIn("技术", m.unlocked_technologies(1))
         m.power_plants[1] = 12
         self.assertEqual(m.power(1), (12, 12))
         m.stainless[1] = 1
@@ -1512,9 +1683,9 @@ class CFWorldTests(unittest.TestCase):
         site = m.lands[0]
         site.owner = 1
         stock = m.mineral_totals[1]
-        stock[:] = self.world["mineral_amounts"]({"混凝土": 7, "铝合金": 4, "浓缩铀": 5, "水": 12})
+        stock[:] = self.world["mineral_amounts"]({"混凝土": 9, "铝合金": 4, "浓缩铀": 5, "水": 12})
         self.assertIsNone(m.build(1, 0, "核电站反应堆"))
-        self.assertIn("NPPR升级", m.unlocked_technologies(1))
+        self.assertIn("原子碰撞", m.unlocked_technologies(1))
         m.begin_turn()
         self.assertEqual(m.power(1), (40, 0))
         self.assertFalse(any(stock))
@@ -1574,6 +1745,25 @@ class CFWorldTests(unittest.TestCase):
             m.play_enemy()
             self.assertGreaterEqual(min(m.mineral_totals[2]), 0)
         self.assertGreater(m.mineral_totals[2][self.world["MINERAL_INDEX"]["炸药"]], 0)
+
+    def test_ai_grows_research_from_empty_stock(self):
+        m = self.world["Match"]()
+        m.side = 2
+        for land in m.lands[:20]:
+            land.owner = 2
+            land.has_canal = True
+            land.minerals = tuple(range(self.world["DEPOSIT_COUNT"]))
+        for turn in range(1, 41):
+            m.round = turn
+            m.begin_turn()
+            m.play_enemy()
+            self.assertGreaterEqual(min(m.mineral_totals[2]), 0)
+        self.assertGreaterEqual(m.building_count(2, "科技研究所"), 3)
+        self.assertGreater(m.power_level[2], 0)
+        self.assertGreater(m.mining_level[2], 0)
+        self.assertGreater(m.gas_level[2], 0)
+        self.assertGreaterEqual(m.power(2)[0], m.power(2)[1])
+        self.assertFalse(any(levels[1] for levels in m.tech_levels.values()))
 
     def test_ai_combines_armies_without_moving_twice(self):
         m = self.world["Match"]()
