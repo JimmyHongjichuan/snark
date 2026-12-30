@@ -86,6 +86,78 @@ class CFWorldTests(unittest.TestCase):
         self.click(self.game.panel_cancel.center)
         self.assertIsNone(self.game.panel_building)
 
+    def test_building_scroll_and_recipes(self):
+        g = self.game
+        g.enemy_count = self.world["MAX_ENEMIES"]
+        self.start_match()
+        self.click(g.technology_button.center)
+        camera = g.camera.copy()
+        def wheel(steps):
+            g.handle_event(pygame.event.Event(pygame.MOUSEWHEEL, y=steps))
+        seen = set()
+        for _ in self.world["BUILDINGS"]:
+            g.draw_technology()
+            for name, button in zip(self.world["BUILDINGS"], g.building_names):
+                if g.building_view.contains(button):
+                    seen.add(name)
+            wheel(-1)
+        self.assertEqual(seen, set(self.world["BUILDINGS"]))
+        self.assertEqual(g.building_scroll, g.building_limit)
+        self.click(g.building_names[-1].center)
+        self.assertEqual(g.panel_building, "运河")
+        wheel(50)
+        self.assertEqual(g.building_scroll, g.building_limit)
+        self.click(g.panel_cancel.center)
+        wheel(50)
+        self.assertEqual(g.building_scroll, 0)
+        self.assertEqual(g.camera, camera)
+        self.assertEqual(g.building_info("水泥厂")[:2], ("硅 × 3 + 水 × 2  →  水泥 × 1", 0))
+        g.match.alloy_level[1] = 3
+        recipe, watts, _ = g.building_info("合金厂")
+        self.assertEqual(watts, 2)
+        self.assertIn("铝合金 × 7", recipe)
+        self.assertIn("不锈钢 × 4", recipe)
+
+    def test_building_partial_frames_match_fresh_render(self):
+        self.start_match()
+        g = self.game
+        self.click(g.technology_button.center)
+        g.present_frame(0)
+
+        def check_frame(event):
+            g.handle_event(event)
+            with patch.object(g, "draw_technology", side_effect=AssertionError("full redraw")):
+                g.present_frame(pygame.time.get_ticks())
+            partial = pygame.image.tostring(g.screen, "RGB")
+            g.stock_cache = None
+            g.building_cards.clear()
+            g.present_scene()
+            self.assertTrue(partial == pygame.image.tostring(g.screen, "RGB"))
+
+        for step in (-1, -.5, .5, 1):
+            check_frame(pygame.event.Event(pygame.MOUSEWHEEL, y=int(step), precise_y=step))
+        self.click(g.building_names[3].center)
+        g.present_frame(pygame.time.get_ticks())
+        g.present_frame(g.fade_start_ms + g.fade_duration)
+        check_frame(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_3, unicode="3"))
+        check_frame(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_BACKSPACE))
+
+    def test_inventory_and_recipe_caches_refresh_after_changes(self):
+        self.start_match()
+        g = self.game
+        self.click(g.technology_button.center)
+        g.draw_technology()
+        card = g.building_cards["冶炼厂"]
+        table = g.stock_cache
+        g.draw_technology()
+        self.assertIs(table, g.stock_cache)
+        self.assertIs(card, g.building_cards["冶炼厂"])
+        g.match.mineral_totals[1][0] += 12
+        g.match.smelting_level[1] = 1
+        g.draw_technology()
+        self.assertIsNot(table, g.stock_cache)
+        self.assertIsNot(card, g.building_cards["冶炼厂"])
+
     def test_building_costs_and_unlocks(self):
         self.start_match()
         match = self.game.match
@@ -149,6 +221,7 @@ class CFWorldTests(unittest.TestCase):
         stock[:] = self.world["mineral_amounts"]({"钢": 1, "混凝土": 10})
         self.assertTrue(m.build(1, [a, b], "运河"))
         self.assertFalse(m.lands[a].has_canal)
+        g.handle_event(pygame.event.Event(pygame.MOUSEWHEEL, y=-16))
         self.click(g.building_names[self.world["BUILDINGS"].index("运河")].center)
         self.click(g.panel_confirm.center)
         with patch.object(g, "land_at", return_value=a):
@@ -205,6 +278,7 @@ class CFWorldTests(unittest.TestCase):
         self.assertEqual(m.water_capacity(1), 0)
         g.started = True
         self.click(g.technology_button.center)
+        g.handle_event(pygame.event.Event(pygame.MOUSEWHEEL, y=-3))
         self.click(g.building_names[self.world["BUILDINGS"].index("水厂")].center)
         self.click(g.panel_confirm.center)
         self.assertEqual(g.placing, "水厂")
@@ -850,7 +924,9 @@ class CFWorldTests(unittest.TestCase):
         g.draw_technology()
         for i, rect in enumerate(g.building_names):
             self.assertFalse(rect.inflate(0, 8).collidelistall(g.building_names[:i]))
-            self.assertLess(rect.bottom, 1024)
+            self.assertEqual(rect.x, g.building_names[0].x)
+            if i:
+                self.assertGreater(rect.top, g.building_names[i-1].bottom)
         self.click(g.research_tab.center)
         view = self.world["TREE_VIEW"]
         self.assertFalse(view.colliderect(self.world["TREE_DETAILS"]))
@@ -991,16 +1067,87 @@ class CFWorldTests(unittest.TestCase):
             g.draw_map()
             self.assertIsNot(g.map_cache, before)
 
-    def test_uncapped_loop_presents_without_waiting(self):
+    def test_idle_menu_waits_for_input_until_next_radar_frame(self):
         g = self.game
-        events = [[], [], [], [pygame.event.Event(pygame.QUIT)]]
         with patch.object(g, "start_background_music"), patch.object(g, "save_nickname"), \
-                patch.object(pygame.event, "get", side_effect=events), \
-                patch.object(pygame.event, "wait", side_effect=AssertionError("frame limiter")), \
+                patch.object(pygame.event, "get", return_value=[]), \
+                patch.object(pygame.event, "wait", return_value=pygame.event.Event(pygame.QUIT)) as wait, \
                 patch.object(pygame.time, "get_ticks", return_value=1000), \
                 patch.object(pygame.display, "flip") as flip:
             g.run()
-            self.assertEqual(flip.call_count, 3)
+            wait.assert_called_once_with(33)
+            flip.assert_called_once()
+
+    def test_overview_partial_update_matches_full_rebuild(self):
+        g = self.game
+        g.spectating = True
+        self.start_match()
+        g.draw_map()
+        home = next(l for l in g.match.lands if l.owner == 1)
+        home.troops += 100000
+        home.has_mine = True
+        with patch.object(g, "render_map_area", wraps=g.render_map_area) as draw:
+            g.draw_map()
+            self.assertGreater(draw.call_count, 0)
+            self.assertLess(draw.call_count, len(g.overview_tiles[2]))
+        pixels = pygame.image.tostring(g.map_screen, "RGB")
+        g.map_cache_key = g.overview_tiles = None
+        g.draw_map()
+        self.assertEqual(pixels, pygame.image.tostring(g.map_screen, "RGB"))
+
+    def test_split_typing_only_updates_amount_box(self):
+        self.start_match()
+        g = self.game
+        g.selected = g.match.start(0)
+        g.started = True
+        g.split_target = next(iter(g.match.lands[g.selected].neighbors))
+        g.present_scene()
+        g.handle_event(pygame.event.Event(pygame.TEXTINPUT, text="123"))
+        self.assertFalse(g.scene_dirty)
+        with patch.object(pygame.display, "update") as update:
+            g.present_updates()
+            update.assert_called_once_with([g.amount_box])
+        pixels = pygame.image.tostring(g.screen, "RGB")
+        g.present_scene()
+        self.assertEqual(pixels, pygame.image.tostring(g.screen, "RGB"))
+
+    def test_rapid_navigation_blends_from_visible_frame_and_finishes_exactly(self):
+        self.start_match()
+        g = self.game
+        pixels = lambda: pygame.image.tostring(g.screen, "RGB")
+        with patch.object(pygame.time, "get_ticks", return_value=1000) as clock:
+            g.present_frame(1000)
+            original = pixels()
+            self.click(g.technology_button.center)
+            g.present_frame(1000)
+            self.assertEqual(original, pixels())
+            clock.return_value = 1095
+            with patch.object(g, "draw_technology", side_effect=AssertionError("redrew static page")):
+                g.present_frame(1095)
+            halfway = pixels()
+            self.assertNotEqual(original, halfway)
+            self.assertNotEqual(halfway, pygame.image.tostring(g.fade_to, "RGB"))
+            self.click(g.technology_tabs[1][0].center)
+            g.present_frame(1095)
+            self.assertEqual(halfway, pixels())
+            target = pygame.image.tostring(g.fade_to, "RGB")
+            g.present_frame(1400)
+            self.assertEqual(target, pixels())
+            self.assertIsNone(g.fade_at)
+            self.assertIsNone(g.fade_from)
+            self.assertIsNone(g.fade_to)
+
+    def test_map_mode_fades_but_camera_motion_does_not(self):
+        self.start_match()
+        g = self.game
+        g.present_frame(0)
+        self.click(g.map_modes["地形"].center)
+        g.present_frame(1)
+        self.assertIsNotNone(g.fade_at)
+        g.present_frame(g.fade_start_ms + g.fade_duration)
+        g.zoom_map(self.world["MAP_VIEW"].center, 1)
+        g.present_frame(pygame.time.get_ticks())
+        self.assertIsNone(g.fade_at)
 
     def test_idle_ticks_do_not_count_as_frames(self):
         game = self.game

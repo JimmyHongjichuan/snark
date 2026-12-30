@@ -62,7 +62,7 @@ NICKNAME_LIMIT = 12
 TECH_TABLE_LEFT = 88
 TECH_TABLE_WIDTH = WIDTH - 2 * TECH_TABLE_LEFT
 TECH_TABLE_TOP, TECH_TABLE_STEP = 280, 68
-CONSTRUCTION_ROW_TOP, CONSTRUCTION_ROW_STEP = 540, 55
+BUILDING_LIST_BOTTOM = 1024
 NICKNAME_FILE = Path(__file__).resolve().with_name("cf_nickname.txt")
 BACKGROUND_MUSIC = Path(__file__).resolve().parent / "assets" / "BLOODSEEKER.mp3"
 
@@ -748,7 +748,7 @@ def mineral_cluster(minerals, rows, icon_size, pixel_size=None):
             icon = mineral_icon(mineral, pixel_icon_size, False)
             cluster.blit(icon, (round((left + column * spacing) * sx), round(row * spacing * sy)))
         start += count
-    return cluster
+    return cluster.premul_alpha()
 
 
 @lru_cache(maxsize=64)
@@ -757,43 +757,17 @@ def mineral_cluster_mask(size):
 
 
 @lru_cache(maxsize=4096)
-def mineral_cluster_position(polygon, center, count, owned):
+def mineral_cluster_position(polygon, center, count):
+    # Fit once in world coordinates. Camera movement only projects the result.
     xs, ys = zip(*polygon)
     left, top = min(xs), min(ys)
-    shape = pygame.Surface((max(xs) - left + 1, max(ys) - top + 1), pygame.SRCALPHA)
-    pygame.draw.polygon(shape, WHITE, [(x - left, y - top) for x, y in polygon])
-    mask = pygame.mask.from_surface(shape)
-    cx, cy = center[0] - left, center[1] - top
-    bands = [(0, shape.get_height())]
-    if owned:
-        bands.insert(0, (max(0, cy - 4), min(shape.get_height(), cy + 12)))
-    anchor_y = cy + 4 if owned else cy
-    for y_min, y_max in bands:
-        for icon_size in (7, 6, 5, 4):
-            for rows in range(2, min(5, count) + 1):
-                width, height = mineral_cluster_size(count, rows, icon_size)
-                if width > shape.get_width() or height > y_max - y_min:
-                    continue
-                xs = sorted(range(shape.get_width() - width + 1), key=lambda x: abs(x + width / 2 - cx))
-                ys = sorted(range(y_min, y_max - height + 1), key=lambda y: abs(y + height / 2 - anchor_y))
-                footprint = mineral_cluster_mask((width, height))
-                for y in ys:
-                    for x in xs:
-                        if mask.overlap_area(footprint, (x, y)) == width * height:
-                            return left + x, top + y, rows, icon_size
-    width, height = mineral_cluster_size(count, 2, 4)
-    return center[0] - width // 2, center[1] - height // 2, 2, 4
-
-
-@lru_cache(maxsize=512)
-def mineral_overlay(local_poly, size, center_px, minerals, icon_limit, placing):
-    clip_rect = pygame.Rect((0, 0), size)
-    count = len(minerals)
+    clip_rect = pygame.Rect(left, top, max(xs)-left+1, max(ys)-top+1)
     mask_surface = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-    pygame.draw.polygon(mask_surface, (255,255,255,255), local_poly)
+    pygame.draw.polygon(mask_surface, WHITE, [(x-left, y-top) for x, y in polygon])
     polygon_mask = pygame.mask.from_surface(mask_surface)
+    center_px = center[0]-left, center[1]-top
     best = None
-    for icon_size in range(max(3, icon_limit), 1, -1):
+    for icon_size in range(7, 1, -1):
         for rows in range(min(5, count), 1, -1):
             width, height = mineral_cluster_size(count, rows, icon_size)
             if width > clip_rect.w or height > clip_rect.h:
@@ -816,17 +790,8 @@ def mineral_overlay(local_poly, size, center_px, minerals, icon_limit, placing):
             break
     if best:
         xx, yy, rows, icon_size = best
-        cluster = mineral_cluster(minerals, rows, icon_size)
-        local = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-        local.blit(cluster, (xx, yy))
-        local.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
-        if placing:
-            backing = pygame.Surface(clip_rect.size, pygame.SRCALPHA)
-            backing.fill((238,244,250,220))
-            backing.blit(mask_surface, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
-            return local, backing
-        return local, None
-    return None, None
+        return left + xx, top + yy, rows, icon_size
+    return None
 
 
 def draw_building_icon(surface, center, color=BLACK, *, scale=1):
@@ -2075,6 +2040,7 @@ class ChineseFont:
         self.face.kerning = True
         self.face.pad = True
 
+    @lru_cache(maxsize=1024)
     def size(self, text):
         return self.face.get_rect(text).size
 
@@ -2098,7 +2064,7 @@ def font_paths():
 
 @lru_cache(maxsize=256)
 def render_text(font, text, color):
-    return font.render(text, True, color)
+    return font.render(text, True, color).convert_alpha()
 
 
 class Game:
@@ -2112,6 +2078,9 @@ class Game:
         self.hide_terrain_minerals = False
         self.map_cache = None
         self.map_cache_key = None
+        self.previous_zoom = None
+        self.overview_tiles = None
+        self.animation_regions = []
         self.scene_dirty = True
         self.hovered_button = None
         self.visible_buttons = []
@@ -2137,6 +2106,13 @@ class Game:
         self.match = None
         self.loading = None
         self.transition_image = None
+        self.shown_view = None
+        self.fade_buffers = None
+        self.stock_cache = None
+        self.building_cards = {}
+        self.building_update = None
+        self.fade_from = self.fade_to = None
+        self.fade_at = None
         self.camera = MAP_VIEW.copy()
         self.camera_dirty = False
         self.zoom_step = 0
@@ -2158,6 +2134,7 @@ class Game:
         self.technology_open = False
         self.research_branch = "采矿场"
         self.technology_section = "矿物与建筑"
+        self.building_scroll = 0.0
         self.building_notice = ""
         self.technology_quantity = ""
         self.panel_building = None
@@ -2167,6 +2144,7 @@ class Game:
         self.reset_tree()
         self.split_target = None
         self.split_amount = ""
+        self.amount_dirty = False
         self.joint_mode = False
 
     def font(self, size, style):
@@ -2259,8 +2237,30 @@ class Game:
     recruit_button = pygame.Rect(1420, 838, 180, 50)
     deploy_button = pygame.Rect(1620, 838, 180, 50)
     technology_back_button = pygame.Rect(1656, 54, 176, 48)
-    building_names = tuple(pygame.Rect(96 + (row // 9) * 880, CONSTRUCTION_ROW_TOP + 4 + (row % 9) * CONSTRUCTION_ROW_STEP, 165, 38)
-                           for row in range(len(BUILDINGS)))
+
+    @property
+    def building_view(self):
+        top = 368 + 30 * len(self.match.reserves)
+        return pygame.Rect(88, top, TECH_TABLE_WIDTH, BUILDING_LIST_BOTTOM - top)
+
+    @property
+    def building_rows(self):
+        return self.building_view.height // 110
+
+    @property
+    def building_limit(self):
+        return len(BUILDINGS) - self.building_rows
+
+    @property
+    def building_names(self):
+        # Scroll in rows so wheel notches stay aligned and trackpads can move
+        # by fractional rows. Drawing and hit testing share these rectangles.
+        view = self.building_view
+        step = view.height / self.building_rows
+        top = view.y + 14 + round((step - 112) / 2)
+        return tuple(pygame.Rect(view.x + 22, top + round((i - self.building_scroll) * step), 196, 45)
+                     for i in range(len(BUILDINGS)))
+
     panel_boost = pygame.Rect(804, 345, 554, 54)
     panel_confirm = pygame.Rect(968, 610, 260, 54)
     panel_cancel = pygame.Rect(700, 610, 226, 54)
@@ -2448,6 +2448,18 @@ class Game:
         self.interface_panel(pygame.Rect(TECH_TABLE_LEFT, y, TECH_TABLE_WIDTH, height))
 
     def draw_mineral_stock(self):
+        # Stock changes on settlement and purchases, not on scrolling or typing.
+        key = (self.spectating, self.nickname,
+               tuple((owner, tuple(values)) for owner, values in self.match.mineral_totals.items()))
+        area = pygame.Rect(88, 215, TECH_TABLE_WIDTH, 79 + 30 * len(key[2]))
+        if self.stock_cache is not None and self.stock_cache[0] == key:
+            self.screen.blit(self.stock_cache[1], area)
+            return
+        self.screen.blit(self.technology_background, area, area)
+        self.draw_stock_table()
+        self.stock_cache = key, self.screen.subsurface(area).copy()
+
+    def draw_stock_table(self):
         self.label("阵营", (112, 257), 21, UI_MUTED, style="bold")
         columns = []
         x = 352
@@ -2543,6 +2555,7 @@ class Game:
         self.label(self.building_notice, (112, 936), 21, UI_ACCENT)
 
     def reset_tree(self):
+        self.tree_page = 0
         self.tree_nodes = {}
         self.tree_detail = None
         self.tree_scale = 1.0
@@ -2748,77 +2761,86 @@ class Game:
                 self.label(str(count), (x, y + 24), 23, UI_TEXT if count else UI_DIM, True, style="number")
             self.label(str(self.match.water_capacity(owner)), (1731, y + 24), 23, UI_ACCENT, True, style="number")
 
-    alloy_button = pygame.Rect(520, 500, 510, 33)
-    reactor_button = pygame.Rect(1060, 500, 725, 33)
+    @property
+    def alloy_button(self):
+        return pygame.Rect(552, self.building_view.top - 55, 540, 40)
+
+    @property
+    def reactor_button(self):
+        return pygame.Rect(1110, self.building_view.top - 55, 720, 40)
+
+    def building_info(self, name):
+        """One site's ordinary turn output, before optional explosive boosts."""
+        m = self.match
+        bonus = m.smelting_bonus(PLAYER)
+        level = m.alloy_level[PLAYER]
+        watts = 0
+        note = ""
+        if name == "矿井":
+            recipe = f"本地矿藏  →  每种天然矿物 × {m.mining_output(PLAYER)}"
+            note = "每块己方领地限一座，可与同地采矿场叠加"
+        elif name == "采矿场":
+            watts = 1
+            recipe = f"同地矿井供矿  →  每种天然矿物额外 × {m.mining_output(PLAYER)}"
+            note = "每块限一座，须与矿井同地且供电充足才有额外产出"
+        elif name == "电厂":
+            recipe = f"普通地块发电 × {m.plant_output(PLAYER)}    /    沿河地块发电 × {m.plant_output(PLAYER, True)}"
+            note = "同一地块可建多座，电力由全阵营共享"
+        elif name == "水厂":
+            recipe = f"水 × {m.water_output(PLAYER)}    /    储水上限 +50    /    当前蓄水 {m.mineral_totals[PLAYER][MINERAL_INDEX['水']]} / {m.water_capacity(PLAYER)}"
+            note = ("任意己方地块" if m.water_level[PLAYER] >= 4 else "沿海、沿河或有运河的地块") + "，每块限一座"
+        elif name == REACTOR:
+            recipe = f"浓缩铀 × 5 + 水 × 12  →  电力 × {m.reactor_output(PLAYER)}"
+            note = "缺料时强制运行会熔毁，清空邻地并造成 3 回合辐射"
+        elif name == "运河":
+            recipe = "开挖后允许在该地块建造水厂，不作为天然河流加成"
+            note = "需研发引渠发，每块己方领地限一次"
+        elif name == "工厂":
+            recipe = "支持科技研发并维持采矿科技运转"
+            note = "五级采矿科技依次占用 1、1、1、3、10 座工厂，全部启用共需 16 座"
+        elif name == "兵营":
+            recipe = "兵力驻训设施，不消耗生产原料"
+            note = "无独立资源产出"
+        elif name == "科技研究所":
+            watts = RECIPES[name][2]
+            recipe = f"技术推进 +0.2    /    当前累计 {m.research[PLAYER]:.1f}"
+            note = "多座研究所的技术推进可叠加"
+        else:
+            inputs, outputs, watts = RECIPES[name]
+            def ratio(source, result, extra=0):
+                used = " + ".join(f"{k} × {v}" for k, v in source.items())
+                made = " + ".join(f"{k} × {v + extra}" for k, v in result.items())
+                return f"{used}  →  {made}"
+
+            extra = alloy_bonus(level, name)
+            if name in ("冶炼厂", "合金厂"):
+                extra += bonus
+            if name == "制气所":
+                outputs = gas_outputs(m.gas_level[PLAYER])
+            recipe = ratio(inputs, outputs, extra)
+            note = "每座每回合最多加工一批，原料不足时不加工"
+            if name == "合金厂":
+                steel_in, steel_out, _ = stainless_recipe(bonus)
+                recipe += "     或     " + ratio(steel_in, steel_out, alloy_bonus(level, name))
+                steel = m.stainless[PLAYER]
+                note = f"分配：铝合金 {m.building_count(PLAYER, name)-steel} 座，不锈钢 {steel} 座"
+                if level >= 5:
+                    note += "，缺料时可用其他金属补足"
+            elif name == "液态富集厂":
+                recipe = "    /    ".join(f"{gas} × 1 → {liquid} × 1" for gas, liquid in zip(GASES, LIQUIDS))
+                note = "四条配方独立加工，共用电力，缺少某种气体不影响其他气体"
+        if name in TECH_BRANCHES:
+            note += "    ·    解锁 " + TECH_BRANCHES[name][0]
+        return recipe, watts, note
 
     def draw_buildings(self):
         self.draw_mineral_stock()
         if self.spectating:
             self.draw_building_comparison()
             return
-        self.label("点击建筑名称查看详情", (110, 506), 20, UI_MUTED)
-        steel = self.match.stainless[PLAYER]
-        aluminum = self.match.building_count(PLAYER, "合金厂") - steel
-        self.interface_button(self.alloy_button, f"铝合金 ×{aluminum}    不锈钢 ×{steel}    点击调整分配", size=18)
-        policy = "强制运行（缺料将熔毁）" if self.match.force_run[PLAYER] else "缺料自动停运"
-        self.interface_button(self.reactor_button, f"反应堆策略：{policy}    点击切换", size=18)
-        water = self.match.mineral_totals[PLAYER][MINERAL_INDEX["水"]]
-        output = self.match.mining_output(PLAYER)
-        bonus = self.match.smelting_bonus(PLAYER)
-        level = self.match.alloy_level[PLAYER]
-        alloy = bonus + alloy_bonus(level, "合金厂")
-        nuclear = self.match.reactor_output(PLAYER)
-        nickel = stainless_recipe(bonus)[0]["镍"]
-        base = self.match.plant_output(PLAYER)
-        river = self.match.plant_output(PLAYER, True)
-        water_rule = "全部己方地块可建" if self.match.water_level[PLAYER] >= 4 else "沿海、沿河或运河地块可建"
-        details = {
-            "运河": "需研发引渠发 · 每块开挖一次 · 可在该地块建造水厂，不计入天然河流",
-            "矿井": f"每回合开采本地每种矿物各 {output} 份，每块领地限一座",
-            "采矿场": f"有矿井且供电时每种矿物额外 +{output} · 用电 1 · 解锁大矿井研发",
-            "电厂": f"每座每回合发电 {base} · 沿河 {river} · 解锁磁能反应炉研发",
-            "兵营": "兵力驻训设施",
-            "水厂": f"{water_rule}，每块一座 · 每回合 +{self.match.water_output(PLAYER)} 水 · 每座容量 50 · 共享 {water}/{self.match.water_capacity(PLAYER)} · 解锁拦坝法",
-        }
-        for name, (inputs, outputs, watts) in RECIPES.items():
-            if name == "液态富集厂":
-                details[name] = "每回合氢、氧、氮、氦各液化 1 份 · 耗电 2 · 解锁富集升级"
-                continue
-            if name == "制气所":
-                outputs = gas_outputs(self.match.gas_level[PLAYER])
-            source = " ".join(f"{amount}{item}" for item, amount in inputs.items())
-            result = " ".join(f"{amount + (bonus if name == '冶炼厂' else 0) + alloy_bonus(level, name)}{item}" for item, amount in outputs.items())
-            details[name] = f"每回合 {source} → {result}"
-            if watts:
-                details[name] += f" · 耗电 {watts}"
-            if name in TECH_BRANCHES:
-                details[name] += f" · 解锁{TECH_BRANCHES[name][0]}"
-        details.update({
-            "合金厂": f"3铁 4铝 → {4+alloy}铝合金 或 2钢 3铬 {nickel}镍 → {1+alloy}不锈钢 · 耗电 2"
-                   + (" · 缺料时自动用其他金属补足" if level >= 5 else " · 解锁勾对法"),
-            "工厂": "前三项采矿科技各需 1 座工厂，矿脉互通需 3 座，盾构机需 10 座，共 16 座",
-            "科技研究所": f"每回合技术推进 +0.2 · 耗电 5 · 当前 {self.match.research[PLAYER]:.1f}",
-            REACTOR: f"5浓缩铀 12水 → {nuclear}电 · 解锁NPPR升级 · 熔毁清空邻地并造成3回合辐射",
-        })
-        summaries = {
-            "合金厂": f"每批产出 {4+alloy} 铝合金或 {1+alloy} 不锈钢 · 耗电 2",
-            "液态富集厂": "每回合液化氢、氧、氮、氦各 1 份 · 耗电 2",
-            "运河": "需引渠发 · 开挖后可建水厂 · 每块限一次",
-            "冶炼厂": f"每批 1 铁 → {1+bonus} 钢 · 耗电 1 · 解锁冶炼科技",
-            "水厂": f"每回合 +{self.match.water_output(PLAYER)} 水 · 容量 50 · 共享 {water}/{self.match.water_capacity(PLAYER)} · 每块限一座",
-            "工厂": "满足科技研发条件，维持采矿科技运转",
-            "制气所": "生产氢、氧、氮和氦 · 耗电 2 · 解锁制气升级",
-            REACTOR: f"5 浓缩铀 + 12 水 → {nuclear} 电 · 熔毁后辐射持续 3 回合",
-        }
-        for name, button in zip(BUILDINGS, self.building_names):
-            x, y = button.x, button.y - 4
-            self.interface_panel(pygame.Rect(x-8, y, 860, 46))
-            self.interface_button(button, name, size=21)
-            self.label(f"× {self.match.building_count(PLAYER, name)}", (x+178, y+11), 21, UI_ACCENT)
-            self.label(format_minerals(BUILDING_COSTS[name]) or "免费", (x+252, y), 19, UI_TEXT, max_width=596)
-            status = "增产已开 · " if name in self.match.boost_enabled[PLAYER] else ""
-            self.label(status + summaries.get(name, details[name]), (x+252, y+23), 19, UI_MUTED, max_width=596)
-        self.label(self.building_notice, (112, 1039), 22, UI_ACCENT)
+        self.draw_building_list()
+        self.label(self.building_notice or "点击建筑名称查看详情并建造。配比按当前科技计算，增产效果另计。",
+                   (100, 1037), 19, UI_ACCENT if self.building_notice else UI_MUTED, max_width=1700)
         name = self.panel_building
         if not name:
             return
@@ -2826,30 +2848,108 @@ class Game:
         shade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
         shade.fill((3, 10, 22, 180))
         self.screen.blit(shade, (0, 0))
-        self.interface_panel(pygame.Rect(510, 322, 900, 420), border=UI_ACCENT)
-        self.label(name, (564, 357), 36, UI_TEXT, style="bold")
+        self.interface_panel(pygame.Rect(340, 322, 1240, 420), border=UI_ACCENT)
+        self.label(name, (390, 357), 36, UI_TEXT, style="bold")
         level = self.match.explosive_level[PLAYER]
         if name in BOOSTABLE and level >= 2:
             active = name in self.match.boost_enabled[PLAYER]
             self.interface_button(self.panel_boost, ("增产已开  " if active else "增产已关  ") + boost_text(level),
                                   primary=active, size=18)
-        self.label(details[name], (564, 422), 22, UI_MUTED, max_width=790)
+        recipe, watts, note = self.building_info(name)
+        self.label(recipe, (390, 409), 20, UI_ACCENT, max_width=1140)
+        self.label(f"耗电 {watts} / 回合    {note}", (390, 437), 17, UI_MUTED, max_width=1140)
+        self.draw_building_quantity(name)
+        self.interface_button(self.panel_cancel, "取消")
+        self.interface_button(self.panel_confirm, "前往地图选址" if name in PLACED_BUILDINGS else "确认", primary=True)
+        self.label(self.building_notice, (390, 684), 19, UI_WARNING)
+
+    def draw_building_quantity(self, name):
         local = name in PLACED_BUILDINGS
         quantity = 1 if local and name != "电厂" else int(self.technology_quantity or "1")
         total = [n * quantity for n in BUILDING_COSTS[name]]
         stock = self.match.mineral_totals[PLAYER]
         missing = format_minerals([max(0, n - have) for n, have in zip(total, stock)])
         unit = "每块所需" if local else "合计所需"
-        self.label(f"{unit}  {format_minerals(total) or '免费'}", (564, 467), 21, UI_TEXT, max_width=790)
+        self.label(f"{unit}  {format_minerals(total) or '免费'}", (390, 467), 21, UI_TEXT, max_width=1140)
         if missing:
-            self.label("还缺  " + missing, (564, 501), 19, UI_WARNING, max_width=790)
+            self.label("还缺  " + missing, (390, 501), 19, UI_WARNING, max_width=1140)
         hint = "在地图上点选多块己方领地，再确认建造" if local else f"数量  {self.technology_quantity or '1'}    键盘输入数量，默认 1 座"
         if name == "电厂":
             hint = f"每块建造 {self.technology_quantity or 1} 座，键盘输入数量，地图可多选。"
-        self.label(hint, (564, 538), 21, UI_ACCENT)
-        self.interface_button(self.panel_cancel, "取消")
-        self.interface_button(self.panel_confirm, "前往地图选址" if local else "确认", primary=True)
-        self.label(self.building_notice, (564, 684), 19, UI_WARNING)
+        self.label(hint, (390, 538), 21, UI_ACCENT)
+
+    def draw_building_list(self):
+        view = self.building_view
+        step = view.h / self.building_rows
+        first = math.floor(self.building_scroll)
+        last = math.ceil(self.building_scroll) + self.building_rows
+        self.label("建筑目录", (90, view.y-50), 25, UI_TEXT, style="bold")
+        self.label(f"{first+1}–{last} / {len(BUILDINGS)}    滚轮上下浏览", (222, view.y-47), 19, UI_MUTED)
+        steel = self.match.stainless[PLAYER]
+        aluminum = self.match.building_count(PLAYER, "合金厂") - steel
+        self.interface_button(self.alloy_button, f"铝合金 ×{aluminum}    不锈钢 ×{steel}    点击调整分配", size=18)
+        policy = "强制运行（缺料将熔毁）" if self.match.force_run[PLAYER] else "缺料自动停运"
+        self.interface_button(self.reactor_button, f"反应堆策略：{policy}    点击切换", size=18)
+        clip = self.screen.get_clip()
+        self.screen.set_clip(view.clip(clip))
+        buttons = self.building_names
+        for index in range(first, last):
+            name, button = BUILDINGS[index], buttons[index]
+            y = button.y - 14
+            top = y - round((step - 112) / 2)
+            recipe, watts, note = self.building_info(name)
+            level = self.match.explosive_level[PLAYER]
+            if level >= 2 and name in self.match.boost_enabled[PLAYER]:
+                note += "    ·    增产已开，" + boost_text(level)
+            self.interface_panel(pygame.Rect(view.x, top, view.w-24, round(step)-8))
+            self.interface_button(button, name, size=21)
+            self.visible_buttons[-1] = button.clip(view)
+            count = self.match.building_count(PLAYER, name)
+            self.label(f"{index+1:02d}    已建 {count}", (button.centerx, y+80), 17, UI_MUTED, True)
+            # Keep one opaque text strip per building. A partly visible row
+            # can reuse it, but must never replace it with a clipped snapshot.
+            strip = pygame.Rect(332, y+6, 1460, 92)
+            signature = (recipe, watts, note)
+            cached = self.building_cards.get(name)
+            if cached and cached[0] == signature:
+                self.screen.blit(cached[1], strip)
+                continue
+            pygame.draw.line(self.screen, UI_BORDER, (332, y+14), (332, y+90))
+            cost = format_minerals(BUILDING_COSTS[name]) or "免费"
+            self.label("建造成本", (360, y+11), 18, UI_MUTED)
+            self.label(cost, (472, y+10), 20, UI_TEXT, max_width=1080)
+            self.label(f"耗电 {watts} / 回合" if watts else "无需供电", (1590, y+12), 18, UI_WARNING if watts else UI_MUTED)
+            label = "建筑用途" if name in ("工厂", "运河", "兵营") else "每座每回合"
+            self.label(label, (360, y+41), 18, UI_MUTED)
+            self.label(recipe, (472, y+39), 21, UI_ACCENT, max_width=1310)
+            self.label("说明", (360, y+72), 17, UI_MUTED)
+            self.label(note, (472, y+72), 17, UI_MUTED, max_width=1310)
+            if self.screen.get_clip().contains(strip):
+                self.building_cards[name] = signature, self.screen.subsurface(strip).copy()
+        self.screen.set_clip(clip)
+        track = pygame.Rect(view.right-10, view.top, 8, view.h)
+        pygame.draw.rect(self.screen, UI_BORDER, track, border_radius=4)
+        h = round(view.h * self.building_rows / len(BUILDINGS))
+        offset = round((view.h-h) * self.building_scroll / self.building_limit)
+        pygame.draw.rect(self.screen, UI_ACCENT, (track.x, track.y+offset, track.w, h), border_radius=4)
+
+    def refresh_building_region(self):
+        if self.building_update == "quantity":
+            area = pygame.Rect(380, 463, 1160, 112)
+            self.screen.fill(UI_PANEL, area)
+            self.draw_building_quantity(self.panel_building)
+        else:
+            area = self.building_view
+            area.y -= 56
+            area.height += 56
+            self.screen.blit(self.technology_background, area, area)
+            self.visible_buttons = [r for r in self.visible_buttons if not r.colliderect(area)]
+            self.draw_building_list()
+            pointer = pygame.mouse.get_pos()
+            self.hovered_button = next((r for r in self.visible_buttons if r.collidepoint(pointer)), None)
+        self.building_update = None
+        self.fps_frames += 1
+        pygame.display.update(area)
 
     def faction_name(self, owner):
         if self.spectating:
@@ -2896,7 +2996,7 @@ class Game:
         owners = tuple(land.owner for land in match.lands)
         if self.map_mode == "人口" and getattr(self, "population_round", None) != match.round:
             self.population_round = match.round
-            self.map_owners = self.map_cache_key = None
+            self.map_owners = self.map_cache_key = self.previous_zoom = None
         if owners == self.map_owners:
             return
         previous = self.map_owners
@@ -2953,7 +3053,49 @@ class Game:
             if len(points) >= 3:
                 self.unclaimed[i] = owner, points
 
-    def draw_map_terrain(self):
+    def map_render_key(self):
+        match = self.match
+        lands = match.lands
+        camera = self.camera
+        # Keep overlays in the cache only while their game state is unchanged.
+        state = tuple((land.troops, land.has_mine, land.has_mining_site, land.has_reactor, land.has_water_plant, land.has_canal, land.plants,
+                       land.ready if self.joint_mode else 0, land.minerals) for land in lands if land.owner)
+        return (camera.size, match.month if self.map_mode != "行政" else None, self.map_mode, self.hide_terrain_minerals, self.placing, self.map_owners, tuple(i for i, l in enumerate(lands) if l.radiation_until > match.round), state, self.selected, frozenset(self.marked), self.started, self.joint_mode, match.side if self.joint_mode else None, self.selected in self.unclaimed)
+
+    def render_overview(self, area, size):
+        # Each tile has fixed source and destination edges, also on partial
+        # refreshes. Include nearby labels that can cross a tile boundary.
+        lands = self.match.lands
+        geometry = (tuple(area), size)
+        if self.overview_tiles is None or self.overview_tiles[0] != geometry:
+            surface = pygame.Surface(size, depth=self.screen)
+            tiles = []
+            bounds = [land.bounds.inflate(96, 96) for land in lands]
+            for y in range(0, area.h, 384):
+                for x in range(0, area.w, 384):
+                    src = pygame.Rect(area.x+x, area.y+y, min(384, area.w-x), min(384, area.h-y))
+                    left, top = round(x*size[0]/area.w), round(y*size[1]/area.h)
+                    right = round((x+src.w)*size[0]/area.w)
+                    bottom = round((y+src.h)*size[1]/area.h)
+                    dst = pygame.Rect(left, top, right-left, bottom-top)
+                    if dst.w and dst.h:
+                        tiles.append((src, dst, src.collidelistall(bounds)))
+            self.overview_tiles = geometry, surface, tiles, {}
+        _, surface, tiles, previous = self.overview_tiles
+        state = [(l.owner, l.troops, l.has_mine, l.has_mining_site, l.plants,
+                  l.has_canal, l.has_reactor, l.has_water_plant, l.minerals,
+                  l.radiation_until > self.match.round) for l in lands]
+        for src, dst, indices in tiles:
+            signature = tuple(state[i] for i in indices)
+            if previous.get(dst.topleft) == signature:
+                continue
+            visible = [(i, lands[i]) for i in indices]
+            image = self.render_map_area(src, dst.size, 1, 1, visible=visible)
+            surface.blit(image, dst)
+            previous[dst.topleft] = signature
+        return surface
+
+    def draw_map_terrain(self, *, camera_only=False):
         self.unclaimed = {}
         if self.match.advances:
             self.update_advances()
@@ -2961,23 +3103,49 @@ class Game:
         lands = match.lands
         camera = self.camera
         sx, sy = MAP_VIEW.w / camera.w, MAP_VIEW.h / camera.h
-        # Keep overlays in the cache only while their game state is unchanged.
-        state = tuple((land.troops, land.has_mine, land.has_mining_site, land.has_reactor, land.has_water_plant, land.has_canal, land.plants,
-                       land.ready if self.joint_mode else 0) for land in lands if land.owner)
-        key = (camera.size, match.month if self.map_mode != "行政" else None, self.map_mode, self.hide_terrain_minerals, self.placing, self.map_owners, tuple(i for i, l in enumerate(lands) if l.radiation_until > match.round), state, self.selected, frozenset(self.marked), self.started, self.joint_mode, self.split_target, self.split_amount, match.side, self.selected in self.unclaimed)
+        # Camera-only frames cannot change land state. The selected boundary
+        # can still finish animating and change the cached selection outline.
+        key = self.map_cache_key
+        if (not camera_only or key is None or key[-1] != (self.selected in self.unclaimed)):
+            key = self.map_render_key()
         if self.map_cache_key != key or not self.cache_area.contains(camera):
-            # A bounded buffer allows panning without redrawing the entire world at 4x.
-            area = camera.inflate(camera.w // 2, camera.h // 2)
+            # Zoom frames discard the previous scale. Build the extra pan
+            # margin only when the camera actually moves at the same scale.
+            zooming = self.map_cache_key is not None and self.map_cache_key[0] != camera.size
+            if zooming:
+                area = camera.copy()
+            else:
+                area = camera.inflate(camera.w // 2, camera.h // 2)
             area.size = min(area.w, match.bounds.w), min(area.h, match.bounds.h)
             area.clamp_ip(match.bounds)
             size = round(area.w * sx), round(area.h * sy)
-            self.map_cache = self.render_map_area(area, size, sx, sy)
+            saved = self.previous_zoom
+            if zooming and self.map_cache_key[0][0] < MAP_VIEW.w:
+                self.previous_zoom = self.map_cache_key, self.cache_area, self.map_cache
+            else:
+                self.previous_zoom = None
+            if saved and saved[0] == key and saved[1].contains(camera):
+                _, area, self.map_cache = saved
+            elif (sx < 1 and self.map_mode == "行政" and self.selected is None
+                  and not self.placing and not self.joint_mode and not self.marked):
+                self.map_cache = self.render_overview(area, size)
+            else:
+                self.map_cache = self.render_map_area(area, size, sx, sy)
             self.cache_area = area
             self.advance_layers = {}
             self.map_cache_key = key
         x = round((camera.x - self.cache_area.x) * sx)
         y = round((camera.y - self.cache_area.y) * sy)
-        self.map_screen.blit(self.map_cache, (0, 0), (x, y, MAP_VIEW.w, MAP_VIEW.h))
+        view = (self.map_cache_key, self.cache_area.topleft, x, y)
+        partial = camera_only and bool(self.animation_regions) and self.animation_view == view
+        restored = self.animation_regions
+        if partial:
+            for region in self.animation_regions:
+                self.map_screen.blit(self.map_cache, region, region.move(x, y))
+        else:
+            self.map_screen.blit(self.map_cache, (0, 0), (x, y, MAP_VIEW.w, MAP_VIEW.h))
+        self.animation_view = view
+        self.animation_regions = []
 
         # Repaint the moving boundary without rebuilding terrain or labels.
         for i, (owner, points) in self.unclaimed.items():
@@ -2997,13 +3165,19 @@ class Game:
                         round((py - self.cache_area.y) * sy) - y) for px, py in points]
             pygame.draw.polygon(self.map_screen, self.map_color(land, owner), polygon)
             self.map_screen.blit(layer, (rect.x - x, rect.y - y))
+            self.animation_regions.append(rect.move(-x, -y).clip(self.map_screen.get_rect()))
 
-    def render_map_area(self, camera, size_px, sx, sy):
+        if partial:
+            return [r.move(MAP_VIEW.topleft) for r in restored + self.animation_regions]
+        return [MAP_VIEW]
+
+    def render_map_area(self, camera, size_px, sx, sy, *, visible=None):
         match = self.match
         lands = match.lands
         magnified = sx > 1
-        visible = [(i, land) for i, land in enumerate(lands) if camera.colliderect(land.bounds.inflate(14, 12))]
-        surface = pygame.Surface(size_px if magnified else camera.size).convert()
+        if visible is None:
+            visible = [(i, land) for i, land in enumerate(lands) if camera.colliderect(land.bounds.inflate(14, 12))]
+        surface = pygame.Surface(size_px if magnified else camera.size, depth=self.screen)
         if not magnified:
             sx = sy = 1
 
@@ -3062,7 +3236,7 @@ class Game:
 
         if self.map_mode == "地形":
             draw_rivers(surface, match.rivers, project, match.month, sx)
-        for _, land in visible:
+        for i, land in visible:
             x, y = land.center
             if land.owner:
                 color = FACTION_COLORS[land.owner - 1][0]
@@ -3098,19 +3272,21 @@ class Game:
                     image = render_text(self.font(round(10 * sx), "regular"), text, color)
                     surface.blit(image, image.get_rect(center=project((x, y))))
             elif land.minerals and not (self.map_mode == "地形" and self.hide_terrain_minerals):
-                # Find a cluster footprint that fits completely inside the projected polygon.
-                land_poly = [project(point) for point in land.polygon]
-                clip_rect = pygame.Rect(min(p[0] for p in land_poly), min(p[1] for p in land_poly),
-                                        max(p[0] for p in land_poly)-min(p[0] for p in land_poly)+1,
-                                        max(p[1] for p in land_poly)-min(p[1] for p in land_poly)+1)
-                local_poly = tuple((px - clip_rect.x, py - clip_rect.y) for px, py in land_poly)
-                cx, cy = project(land.center)
-                local, backing = mineral_overlay(local_poly, clip_rect.size, (cx - clip_rect.x, cy - clip_rect.y),
-                                                 tuple(land.minerals), round(7 * sx), bool(self.placing))
-                if backing is not None:
-                    surface.blit(backing, clip_rect.topleft)
-                if local is not None:
-                    surface.blit(local, clip_rect.topleft, special_flags=pygame.BLEND_PREMULTIPLIED)
+                layout = mineral_cluster_position(land.polygon, land.center, len(land.minerals))
+                if layout:
+                    mx, my, rows, icon_size = layout
+                    w, h = mineral_cluster_size(len(land.minerals), rows, icon_size)
+                    size = round(w * sx), round(h * sy)
+                    cluster = mineral_cluster(land.minerals, rows, icon_size, size)
+                    if self.placing:
+                        points = polygons.get(i) or tuple(map(project, land.polygon))
+                        left, top = project(land.bounds.topleft)
+                        backing = pygame.Surface((round(land.bounds.w*sx)+2,
+                                                  round(land.bounds.h*sy)+2), pygame.SRCALPHA)
+                        pygame.draw.polygon(backing, (238, 244, 250, 220),
+                                            [(px-left, py-top) for px, py in points])
+                        surface.blit(backing, (left, top))
+                    surface.blit(cluster, project((mx, my)), special_flags=pygame.BLEND_PREMULTIPLIED)
 
             if land.has_mine:
                 mx = x - 6 if land.has_mining_site else x
@@ -3135,7 +3311,7 @@ class Game:
         for i, (owner, points) in self.unclaimed.items():
             color = self.map_color(self.match.lands[i], owner, mini=True)
             pygame.draw.polygon(self.screen, color, tuple(map(self.minimap_point, points)))
-            pygame.draw.polygon(self.screen, (113, 136, 156), tuple(map(self.minimap_point, self.match.lands[i].polygon)), 1)
+            pygame.draw.polygon(self.screen, (113, 136, 156), self.minimap_outlines[i], 1)
         if self.map_mode == "盛行风":
             for y in range(rect.top + 10, rect.bottom, 20):
                 world_y = self.match.bounds.top + (y - rect.top) / self.minimap_scale
@@ -3425,10 +3601,10 @@ class Game:
 
     def draw_split(self):
         self.visible_buttons.clear()
-        overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-        overlay.fill((22, 24, 28, 100))
-        self.screen.blit(overlay, (0, 0))
-        pygame.draw.rect(self.screen, WHITE, (665, 390, 590, 310), border_radius=14)
+        # Keep the map and its mineral colors untouched outside the dialog.
+        dialog = pygame.Rect(665, 390, 590, 310)
+        pygame.draw.rect(self.screen, WHITE, dialog, border_radius=14)
+        pygame.draw.rect(self.screen, BLUE, dialog, 3, border_radius=14)
         source = self.match.lands[self.selected]
         target = self.match.lands[self.split_target]
         self.label("向相邻领地分兵", (700, 425), 34, style="bold")
@@ -3436,14 +3612,18 @@ class Game:
         if target.owner not in (0, PLAYER):
             detail += f" · 敌方守军 {target.troops} 人"
         self.label(detail, (700, 484))
+        self.draw_split_amount()
+        self.button(self.send_button, "确定派兵")
+        self.button(self.back_button, "取消", False)
+        self.label(self.notice, (700, 670), 17)
+
+    def draw_split_amount(self):
+        self.screen.fill(WHITE, self.amount_box)
         pygame.draw.rect(self.screen, BLUE, self.amount_box, 2, border_radius=8)
         if self.split_amount:
             self.label(f"{self.split_amount}", (717, 537), 32, style="number")
         else:
             self.label("输入派兵人数", (717, 543), 25, (89, 105, 126))
-        self.button(self.send_button, "确定派兵")
-        self.button(self.back_button, "取消", False)
-        self.label(self.notice, (700, 670), 17)
 
     def close_split(self):
         self.split_target = None
@@ -3564,15 +3744,21 @@ class Game:
         self.camera.topleft = self.match.bounds.topleft
         self.minimap_drag = None
         self.minimap_rect, self.minimap_scale, self.minimap_point = fit_map(self.match.bounds, MINIMAP_AREA)
-        self.minimap_polygons = [tuple(map(self.minimap_local_point, land.polygon)) for land in self.match.lands]
+        self.minimap_outlines = [tuple(map(self.minimap_point, land.polygon)) for land in self.match.lands]
+        self.minimap_polygons = [tuple((x-self.minimap_rect.x, y-self.minimap_rect.y) for x, y in outline)
+                                 for outline in self.minimap_outlines]
         self.terrain_polygons = [tuple(map(self.terrain_point, land.polygon)) for land in self.match.lands]
         self.minimap_surface = pygame.Surface(self.minimap_rect.size).convert()
         self.terrain_surface = pygame.Surface(self.match.bounds.size).convert()
         self.map_owners = None
         self.map_cache_key = None
+        self.previous_zoom = None
+        self.overview_tiles = None
+        self.animation_regions = []
         yield 45, "分配阵营与起点" if self.spectating else "准备起点选择"
         self.research_branch = "采矿场"
         self.technology_section = "矿物与建筑"
+        self.building_scroll = 0.0
         self.started = False
         self.selected = None
         self.marked.clear()
@@ -3593,7 +3779,7 @@ class Game:
         lands = self.match.lands
         for offset in range(0, len(lands), 50):
             for land in lands[offset:offset + 50]:
-                mineral_cluster_position(land.polygon, land.center, len(land.minerals), bool(land.owner))
+                mineral_cluster_position(land.polygon, land.center, len(land.minerals))
             yield 55 + 30 * min(offset + 50, len(lands)) // len(lands), "布置矿物标记"
         self.refresh_map_surfaces()
         yield 90, "绘制世界地图"
@@ -3668,8 +3854,11 @@ class Game:
         self.terrain_polygons = ()
         self.map_cache = None
         self.map_cache_key = None
+        self.previous_zoom = None
+        self.overview_tiles = None
+        self.animation_regions = []
         self.minimap_surface = None
-        self.minimap_polygons = ()
+        self.minimap_outlines = self.minimap_polygons = ()
         self.map_owners = None
         self.hovered_button = None
         self.scene_dirty = True
@@ -3967,6 +4156,15 @@ class Game:
                 self.scene_dirty = True
         if event.type == pygame.WINDOWFOCUSLOST:
             self.tree_drag = None
+        if (event.type == pygame.MOUSEWHEEL and self.technology_open
+                and self.technology_section == "矿物与建筑" and not self.spectating):
+            if not self.panel_building:
+                steps = getattr(event, "precise_y", 0) or event.y
+                offset = max(0, min(self.building_limit, self.building_scroll - steps))
+                if offset != self.building_scroll:
+                    self.building_scroll = offset
+                    self.building_update = "scroll"
+            return
         if self.technology_open and self.technology_section == "科技树":
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and self.tree_detail:
                 self.scene_dirty = True
@@ -3977,6 +4175,7 @@ class Game:
                 for index, rect in enumerate(self.tree_views):
                     if rect.collidepoint(event.pos):
                         self.reset_tree()
+                        self.tree_page = index
                         self.tree_offset.x -= index * (len(TECH_BRANCHES) - 5) * TREE_PITCH
                         self.scene_dirty = True
                 return
@@ -4055,6 +4254,28 @@ class Game:
             if self.editing and event.type in (pygame.KEYDOWN, pygame.TEXTINPUT, pygame.TEXTEDITING):
                 self.handle_nickname_input(event)
                 return
+        if (self.split_target is not None and self.split_target >= 0
+                and self.paused_at is None and not self.technology_open
+                and event.type in (pygame.KEYDOWN, pygame.TEXTINPUT, pygame.TEXTEDITING)
+                and not (event.type == pygame.KEYDOWN and event.key in
+                         (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER))):
+            before = self.split_amount
+            if event.type == pygame.TEXTINPUT:
+                digits = "".join(c for c in event.text if c in "0123456789")
+                self.split_amount = (before + digits)[:12]
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_BACKSPACE:
+                self.split_amount = before[:-1]
+            self.amount_dirty |= before != self.split_amount
+            return
+        if (self.technology_open and self.panel_building and not self.spectating
+                and event.type in (pygame.KEYDOWN, pygame.TEXTINPUT, pygame.TEXTEDITING)
+                and not (event.type == pygame.KEYDOWN and event.key in
+                         (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_KP_ENTER))):
+            before = self.technology_quantity
+            self.handle_technology_event(event)
+            if before != self.technology_quantity:
+                self.building_update = "quantity"
+            return
         if event.type in (pygame.KEYDOWN, pygame.TEXTINPUT, pygame.TEXTEDITING,
                           pygame.MOUSEBUTTONDOWN):
             self.scene_dirty = True
@@ -4076,15 +4297,9 @@ class Game:
                     self.return_to_menu()
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             self.map_click(event.pos, bool(getattr(event, "mod", pygame.key.get_mods()) & pygame.KMOD_SHIFT))
-        elif self.split_target is not None and self.split_target >= 0:
-            if event.type == pygame.TEXTINPUT:
-                digits = "".join(c for c in event.text if c in "0123456789")
-                self.split_amount = (self.split_amount + digits)[:12]
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_BACKSPACE:
-                    self.split_amount = self.split_amount[:-1]
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                    self.confirm_split()
+        elif (self.split_target is not None and self.split_target >= 0
+              and event.type == pygame.KEYDOWN and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER)):
+            self.confirm_split()
 
     def close_panel(self):
         self.panel_building = None
@@ -4214,6 +4429,8 @@ class Game:
                     self.match.force_run[PLAYER] = not self.match.force_run[PLAYER]
                     self.building_notice = "警告：强制运行时缺料会熔毁！" if self.match.force_run[PLAYER] else "缺料时自动停运。"
                     return
+            if not self.building_view.collidepoint(position):
+                return
             for name, button in zip(BUILDINGS, self.building_names):
                 if button.collidepoint(position):
                     self.close_panel()
@@ -4251,18 +4468,95 @@ class Game:
         except pygame.error as error:
             print(f"《BLOODSEEKER》播放失败：{error}")
 
+    def view_id(self):
+        # Navigation changes only. Hover, typing, panning and AI turns stay live.
+        if self.loading is not None:
+            return ("loading",)
+        if self.match is None:
+            return "menu", self.spectating
+        if self.paused_at is not None:
+            return ("pause",)
+        if self.climate_open:
+            return "climate", self.climate_month, self.climate_index
+        if self.technology_open:
+            return ("tech", self.technology_section, self.panel_building,
+                    self.watch_owner, self.tree_page, self.tree_detail, self.research_branch)
+        return ("map", self.map_mode, self.started, self.placing, self.joint_mode,
+                self.split_target, self.hide_terrain_minerals, self.watch_speed)
+
+    def begin_transition(self):
+        view = self.view_id()
+        old = self.shown_view
+        self.shown_view = view
+        if view == old:
+            return
+        self.fade_from = self.fade_to = self.fade_at = None
+        # Loading already owns its entrance and exit fades.
+        if old is None or view[0] == "loading" or (old[0] == "loading" and view[0] == "map"):
+            return
+        # On rapid navigation start from the actual composite, never queue pages.
+        # Reuse two display-format buffers across consecutive transitions.
+        if self.fade_buffers is None:
+            self.fade_buffers = tuple(pygame.Surface(self.screen.get_size(), depth=self.screen)
+                                      for _ in range(2))
+        self.fade_from = self.fade_buffers[0]
+        self.fade_from.set_alpha(None)
+        self.fade_from.blit(self.screen, (0, 0))
+        self.fade_duration = 135 if old[0] == view[0] else 190
+        self.scene_dirty = True
+
+    def composite_transition(self, now):
+        elapsed = now - self.fade_start_ms
+        if elapsed >= self.fade_duration:
+            self.screen.blit(self.fade_to, (0, 0))
+            self.fade_from = self.fade_to = self.fade_at = None
+            return
+        t = max(0, elapsed / self.fade_duration)
+        eased = t * t * (3 - 2 * t)
+        if elapsed > 0:
+            self.screen.blit(self.fade_to, (0, 0))
+            self.fade_from.set_alpha(round(255 * (1 - eased)))
+        self.screen.blit(self.fade_from, (0, 0))
+        self.fade_at = min(now + 12, self.fade_start_ms + self.fade_duration)
+
+    def present_frame(self, now):
+        if self.building_update:
+            if (not self.scene_dirty and not self.camera_dirty and self.fade_from is None
+                    and self.shown_view == self.view_id()):
+                self.refresh_building_region()
+                return
+            self.scene_dirty = True
+        if self.scene_dirty or self.camera_dirty:
+            self.begin_transition()
+        if self.fade_from is not None and (self.camera_dirty or self.amount_dirty or self.nickname_dirty):
+            # Partial draws must never sample a blended frame as map content.
+            self.scene_dirty = True
+        if self.scene_dirty or self.camera_dirty:
+            self.present_scene()
+            if self.shown_view == ("loading",) and self.loading is None:
+                self.shown_view = self.view_id()
+        elif self.fade_at is None:
+            self.present_updates()
+        elif now >= self.fade_at:
+            self.composite_transition(now)
+            pygame.display.flip()
+            self.fps_frames += 1
+
     def present_scene(self):
+        self.building_update = None
+        self.amount_dirty = False
         pan_only = self.camera_dirty and not self.scene_dirty
         self.camera_dirty = False
         if (pan_only and self.match and not self.climate_open and not self.technology_open and self.paused_at is None
                 and self.loading is None and self.hover_land is None and self.split_target is None):
-            self.draw_map_terrain()
+            areas = self.draw_map_terrain(camera_only=True)
             self.draw_minimap()
+            if areas != [MAP_VIEW]:
+                areas.append(self.minimap_rect.inflate(8, 8))
             if self.fps_badge_value != self.fps:
                 self.draw_fps()
-                pygame.display.update([MAP_VIEW, FPS_BADGE])
-            else:
-                pygame.display.update(MAP_VIEW)
+                areas.append(FPS_BADGE)
+            pygame.display.update(areas)
             self.fps_frames += 1
             return
         self.visible_buttons.clear()
@@ -4287,16 +4581,31 @@ class Game:
         self.nickname_dirty = False
         if self.loading is None and not self.technology_open and not self.climate_open:
             self.draw_fps()
+        if self.fade_from is not None:
+            # Render the new page once, then blend cached frames on the timer.
+            if self.fade_to is None:
+                self.fade_to = self.fade_buffers[1]
+                self.fade_to.blit(self.screen, (0, 0))
+                self.fade_start_ms = pygame.time.get_ticks()
+            else:
+                self.fade_to.blit(self.screen, (0, 0))
+            self.composite_transition(pygame.time.get_ticks())
         pygame.display.flip()
         self.fps_frames += 1
 
-    def present_updates(self, *, flip=False):
+    def present_updates(self):
         if self.loading is not None:
             return
         areas = []
+        if self.amount_dirty:
+            self.draw_split_amount()
+            self.amount_dirty = False
+            areas.append(self.amount_box)
+            self.fps_frames += 1
         now = pygame.time.get_ticks()
         if self.match is None and self.paused_at is None and now >= self.radar_at:
             self.draw_radar(now)
+            self.fps_frames += 1
             areas.append(self.radar_rect)
         if self.match is None and not self.spectating and self.nickname_dirty:
             area = self.nickname_area
@@ -4307,9 +4616,7 @@ class Game:
         if not self.technology_open and not self.climate_open and self.fps != self.fps_badge_value:
             self.draw_fps()
             areas.append(FPS_BADGE)
-        if flip:
-            pygame.display.flip()
-        elif areas:
+        if areas:
             pygame.display.update(areas)
 
     def run(self):
@@ -4317,8 +4624,37 @@ class Game:
             self.start_background_music()
             pygame.key.stop_text_input()
             self.fps_sample_at = pygame.time.get_ticks()
+            animation_at = None
             while self.running:
-                for event in pygame.event.get():
+                if not (self.scene_dirty or self.camera_dirty or self.amount_dirty or self.building_update or
+                        (self.match is None and not self.spectating and self.nickname_dirty)):
+                    now = pygame.time.get_ticks()
+                    deadline = self.fps_sample_at + 1000
+                    if self.fade_at is not None:
+                        deadline = min(deadline, self.fade_at)
+                    if animation_at is not None:
+                        deadline = min(deadline, animation_at)
+                    if self.paused_at is None:
+                        if self.match is None and self.fade_at is None:
+                            deadline = min(deadline, self.radar_at)
+                        elif self.enemy_at is not None:
+                            deadline = min(deadline, self.enemy_at)
+                    if deadline > now:
+                        event = pygame.event.wait(deadline - now)
+                        if event.type != pygame.NOEVENT:
+                            self.handle_event(event)
+                            if not self.running:
+                                break
+                events = pygame.event.get()
+                for index, event in enumerate(events):
+                    # Absolute map coordinates supersede earlier motion samples.
+                    # Keep clicks, wheel events and tree drag thresholds in order.
+                    if (event.type == pygame.MOUSEMOTION and self.match is not None
+                            and not self.technology_open and not self.climate_open
+                            and index + 1 < len(events)
+                            and events[index + 1].type == pygame.MOUSEMOTION
+                            and event.buttons == events[index + 1].buttons):
+                        continue
                     self.handle_event(event)
                     if not self.running:
                         break
@@ -4327,14 +4663,17 @@ class Game:
                 now = pygame.time.get_ticks()
                 self.advance_enemy(now)
                 self.count_frame(now)
-                if self.scene_dirty or self.camera_dirty:
-                    self.present_scene()
-                else:
-                    self.present_updates(flip=True)
-                    self.fps_frames += 1
+                if animation_at is not None and now >= animation_at:
+                    self.camera_dirty = True
+                    animation_at = None
+                self.present_frame(now)
                 if (self.match and self.match.advances and self.paused_at is None
                         and not self.technology_open and not self.climate_open):
-                    self.camera_dirty = True
+                    # Pace autonomous animation only. Input wakes event.wait immediately.
+                    if animation_at is None:
+                        animation_at = now + 8
+                else:
+                    animation_at = None
         finally:
             self.save_nickname()
             pygame.quit()
