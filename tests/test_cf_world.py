@@ -34,6 +34,15 @@ class CFWorldTests(unittest.TestCase):
     def click(self, point):
         self.game.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=point))
 
+    def test_bottom_bar_fits_full_hd_display(self):
+        frame = self.game.display.get_rect()
+        self.assertEqual(frame.size, (1920, 1080))
+        for name in ("technology", "end_match", "watch_stats", "confirm", "cancel", "joint", "gather", "split"):
+            button = getattr(self.game, name + "_button")
+            self.assertGreaterEqual(button.top, self.world["MAP_VIEW"].bottom)
+            self.assertTrue(frame.contains(button), name)
+
+
     def test_world_has_1000_connected_territories_and_a_partial_view(self):
         self.start_match()
         match = self.game.match
@@ -515,6 +524,39 @@ class CFWorldTests(unittest.TestCase):
         m.round = 4
         m.begin_turn()
         self.assertEqual(m.reserves[1], 0)
+
+    def test_map_markers_fit_irregular_territories(self):
+        self.start_match()
+        for land in self.game.match.lands:
+            x, y, side = self.world["map_label_box"](land.polygon, land.center)
+            region = pygame.Rect(0, 0, side, side)
+            region.center = x, y
+            polygon = [(px - region.x, py - region.y) for px, py in land.polygon]
+            surface = pygame.Surface(region.size, pygame.SRCALPHA)
+            pygame.draw.polygon(surface, "white", polygon)
+            self.assertEqual(pygame.mask.from_surface(surface).count(), side * side)
+            for count in (5, 10):
+                width = round(36 * side * 4 / 38)
+                height = round(13 * side * 4 / 38)
+                rows, size = self.world["mineral_grid"](count, width, height, 4)
+                self.assertLessEqual(size[0], width)
+                self.assertLessEqual(size[1], height)
+                self.assertLess(rows, count)
+
+    def test_dense_map_rows_stay_inside_tile(self):
+        sites = [*self.world["SITE_FLAGS"], "电厂"]
+        for scale in (1, 1.5, 3):
+            canvas = pygame.Surface((240, 240), pygame.SRCALPHA)
+            self.game.draw_troop_count(canvas, 987654321, (120, 120), (10, 20, 30), scale)
+            bounds = canvas.get_bounding_rect()
+            self.assertLessEqual(bounds.width, round(34 * scale))
+            self.assertLessEqual(bounds.bottom, 120 + round(7 * scale))
+            canvas.fill((0, 0, 0, 0))
+            self.world["draw_site_row"](canvas, sites, (120, 120), scale)
+            bounds = canvas.get_bounding_rect()
+            self.assertLessEqual(bounds.width, round(36 * scale))
+            self.assertGreaterEqual(bounds.top, 120 - round(4 * scale))
+            self.assertLessEqual(bounds.bottom, 120 + round(5 * scale))
 
     def test_population_labels_use_exact_counts_at_every_zoom(self):
         self.start_match()
@@ -1284,6 +1326,73 @@ class CFWorldTests(unittest.TestCase):
         for _ in range(2):
             g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
             check_transition()
+
+    def test_zoom_cache_reuses_only_unchanged_frames(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        g.match.start(0)
+        g.started = True
+        g.zoom_map(view.center, 5)
+        g.draw_map()
+        original = g.map_cache
+        for delta in (1, 1, -1, -1):
+            g.zoom_map(view.center, delta)
+            g.draw_map_terrain(camera_only=True)
+        self.assertIs(g.map_cache, original)
+        g.zoom_map(view.center, 1)
+        g.draw_map_terrain(camera_only=True)
+        g.match.lands[0].troops += 1
+        g.draw_map()
+        g.zoom_map(view.center, -1)
+        g.draw_map_terrain(camera_only=True)
+        self.assertIsNot(g.map_cache, original)
+
+    def test_zoom_replaces_stale_window_and_capture_pixels(self):
+        self.start_match()
+        g = self.game
+        g.present_frame(0)
+        view = self.world["MAP_VIEW"]
+        with patch("pygame.time.get_ticks", return_value=1000), \
+                patch.object(pygame.display, "update", side_effect=AssertionError("partial swap")):
+            for delta in (1.25, 2.5, 4.75, -2.5, 2.5):
+                g.display.fill((255, 0, 255))
+                g.handle_event(pygame.event.Event(pygame.MOUSEWHEEL, pos=view.center,
+                                                 y=int(delta), precise_y=delta))
+                g.present_frame(1000)
+                self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                                pygame.image.tostring(g.screen, "RGB"))
+            i = next(i for i, land in enumerate(g.match.lands) if g.camera.collidepoint(land.center))
+            x, y = g.match.lands[i].center
+            g.match.advances[i] = 1, [(x - 50, y)], 900
+            g.camera_dirty = True
+            g.present_frame(1000)
+            expected = pygame.image.tostring(g.display, "RGB")
+            g.map_screen.fill((255, 0, 255))
+            g.camera_dirty = True
+            g.present_frame(1000)
+            self.assertTrue(expected == pygame.image.tostring(g.display, "RGB"))
+
+    def test_rapid_zoom_keeps_map_symbols_at_native_resolution(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        for mode in ("行政", "地形", "盛行风"):
+            with self.subTest(mode=mode):
+                g.map_mode = mode
+                g.zoom_map(view.center, -20)
+                g.scene_dirty = True
+                g.present_scene()
+                with patch("pygame.time.get_ticks", return_value=1000):
+                    for step in (2, 2, 3, 4, 1, -2):
+                        g.zoom_map(view.center, step)
+                        g.present_frame(1000)
+                        self.assertIsNone(g.zoom_deadline)
+                        self.assertEqual(g.map_cache_key[0], g.camera.size)
+                        self.assertEqual(g.map_cache_key[2], mode)
+                pixels = pygame.image.tostring(g.map_screen, "RGB")
+                g.draw_map()
+                self.assertEqual(pixels, pygame.image.tostring(g.map_screen, "RGB"))
 
     def test_population_zoom_interrupts_reveal_and_settles_at_native_scale(self):
         self.start_match()
