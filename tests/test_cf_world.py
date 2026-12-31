@@ -20,7 +20,10 @@ class CFWorldTests(unittest.TestCase):
         cls.world = runpy.run_path(str(path))
 
     def setUp(self):
-        self.game = self.world["Game"]()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.save_path = Path(directory.name) / "cf_save.json"
+        self.game = self.world["Game"](save_path=self.save_path)
         self.addCleanup(pygame.quit)
 
     def start_match(self):
@@ -34,10 +37,119 @@ class CFWorldTests(unittest.TestCase):
     def click(self, point):
         self.game.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=point))
 
+    def test_skirmish_difficulties(self):
+        g = self.game
+        self.assertEqual(g.difficulty, "困难")
+        g.enemy_count = self.world["MAX_ENEMIES"]
+        for difficulty in ("简单", "普通", "困难"):
+            with self.subTest(difficulty=difficulty):
+                self.click(g.difficulty_buttons[difficulty].center)
+                self.assertEqual(g.difficulty, difficulty)
+                self.start_match()
+                m = g.match
+                home = m.crossings[0][0]
+                g.selected = home
+                self.click(g.confirm_button.center)
+                self.assertTrue(g.started)
+                owned = {i for i, land in enumerate(m.lands) if land.owner == 1}
+                self.assertEqual({l.owner for l in m.lands if l.owner}, set(m.reserves))
+                self.assertTrue(all(m.building_count(1, name) >= 1 for name in self.world["BUILDINGS"])
+                                if difficulty != "困难" else not any(m.building_count(1, name)
+                                                                 for name in self.world["BUILDINGS"]))
+                if difficulty == "困难":
+                    self.assertEqual(owned, {home})
+                else:
+                    self.assertGreater(len(owned), 1)
+                    self.assertNotIn(m.crossings[0][1], owned)
+                    self.assertEqual(owned, m.starting_continent(home))
+                    self.assertEqual(m.lands[home].plants, m.power_plants[1])
+                    self.assertGreaterEqual(m.power(1)[0], m.power(1)[1])
+                for branch, levels in m.tech_levels.items():
+                    self.assertEqual(levels[1], len(self.world["TECH_LINES"][branch])
+                                     if difficulty == "简单" else 0)
+                if difficulty == "简单":
+                    self.assertEqual(m.unlocked_technologies(1),
+                                     {t for names in self.world["TECH_BRANCHES"].values() for t in names})
+                g.draw_map()
+                g.return_to_menu()
+
+    def test_watch_ignores_skirmish_difficulty(self):
+        g = self.game
+        self.click(g.difficulty_buttons["简单"].center)
+        self.click(g.watch_button.center)
+        self.click(g.difficulty_buttons["普通"].center)
+        self.assertEqual(g.difficulty, "简单")
+        self.start_match()
+        self.assertEqual(sum(l.owner == 1 for l in g.match.lands), 1)
+        self.assertFalse(g.match.power_plants[1])
+
+    def test_save_resume_preserves_match_and_camera_without_new_turn(self):
+        g = self.game
+        g.difficulty = "简单"
+        self.start_match()
+        g.selected = 0
+        self.click(g.confirm_button.center)
+        g.match.round = 17
+        g.match.boost_enabled[1].add("矿井")
+        g.match.research[1] = 123.5
+        g.match.lands[0].ready = 5
+        g.match.mineral_totals[1][0] = 473
+        g.selected = 0
+        g.map_mode = "地形"
+        g.zoom_map(self.world["MAP_VIEW"].center, 3)
+        expected = g.match.snapshot()
+        camera = g.camera.copy()
+        g.handle_event(pygame.event.Event(pygame.QUIT))
+        with patch.object(g, "start_background_music"), patch.object(g, "save_nickname"):
+            g.run()
+        self.assertTrue(self.save_path.exists())
+        self.game = new = self.world["Game"](save_path=self.save_path)
+        self.assertTrue(new.resume_prompt)
+        new.present_scene()
+        self.click(new.continue_button.center)
+        self.assertFalse(new.resume_prompt)
+        self.assertTrue(new.started)
+        self.assertEqual((new.map_mode, new.camera, new.difficulty, new.selected), ("地形", camera, "简单", 0))
+        self.assertTrue(new.match.snapshot() == expected)
+        self.assertIs(new.match.tech_levels["电厂"], new.match.power_level)
+        self.assertIs(new.match.power_plants, new.match.building_counts["电厂"])
+        new.present_scene()
+        new.match.end_turn()
+        new.return_to_menu()
+        pygame.quit()
+        self.game = other = self.world["Game"](save_path=self.save_path)
+        self.press(pygame.K_RETURN)
+        self.assertEqual(other.match.side, 2)
+        self.assertIsNotNone(other.enemy_at)
+        other.advance_enemy(other.enemy_at)
+        self.assertEqual(other.match.side, 1)
+
+    def test_restart_and_invalid_save(self):
+        self.start_match()
+        g = self.game
+        g.selected = 0
+        self.click(g.confirm_button.center)
+        g.toggle_pause()
+        self.click(g.exit_button.center)
+        original = self.save_path.read_bytes()
+        pygame.quit()
+        self.game = new = self.world["Game"](save_path=self.save_path)
+        self.click(new.restart_button.center)
+        self.assertFalse(new.resume_prompt)
+        self.assertIsNone(new.match)
+        self.start_match()
+        self.assertFalse(new.started)
+        self.assertEqual(original, self.save_path.read_bytes())
+        self.save_path.write_text("{broken", encoding="utf-8")
+        pygame.quit()
+        bad = self.world["Game"](save_path=self.save_path)
+        self.assertFalse(bad.resume_prompt)
+        self.assertIn("存档", bad.result)
+
     def test_bottom_bar_fits_full_hd_display(self):
         frame = self.game.display.get_rect()
         self.assertEqual(frame.size, (1920, 1080))
-        for name in ("technology", "end_match", "watch_stats", "confirm", "cancel", "joint", "gather", "split"):
+        for name in ("technology", "end_match", "watch_stats", "confirm", "cancel", "joint", "split"):
             button = getattr(self.game, name + "_button")
             self.assertGreaterEqual(button.top, self.world["MAP_VIEW"].bottom)
             self.assertTrue(frame.contains(button), name)
@@ -404,6 +516,112 @@ class CFWorldTests(unittest.TestCase):
                                            buttons=(1, 0, 0)))
         self.assertEqual(game.camera.bottomright, game.match.bounds.bottomright)
 
+    def press(self, key, mod=0):
+        self.game.handle_event(pygame.event.Event(pygame.KEYDOWN, key=key, mod=mod))
+
+    def test_map_shortcuts_and_keyboard_pan(self):
+        self.start_match()
+        g = self.game
+        for key, mode in zip((pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_1),
+                             ("地形", "盛行风", "人口", "行政")):
+            self.press(key)
+            self.assertEqual(g.map_mode, mode)
+        self.press(pygame.K_EQUALS)
+        x = g.camera.x
+        self.press(pygame.K_d)
+        self.assertGreater(g.camera.x, x)
+        x = g.camera.x
+        g.pan_keyboard(g.pan_at + 1)
+        self.assertGreater(g.camera.x, x)
+        g.handle_event(pygame.event.Event(pygame.WINDOWFOCUSLOST))
+        self.assertFalse(g.pan_keys)
+        self.assertIsNone(g.pan_at)
+        self.press(pygame.K_F1)
+        g.present_scene()
+        self.assertIsNotNone(g.paused_at)
+        self.press(pygame.K_2)
+        self.assertEqual(g.map_mode, "行政")
+        self.press(pygame.K_SPACE)
+        self.assertIsNone(g.paused_at)
+        self.press(pygame.K_t)
+        self.assertTrue(g.technology_open)
+        self.press(pygame.K_ESCAPE)
+        self.press(pygame.K_c)
+        self.assertFalse(g.climate_open)
+        self.press(pygame.K_5)
+        self.assertTrue(g.climate_open)
+
+    def test_command_shortcuts_and_no_player_gather(self):
+        self.start_match()
+        g = self.game
+        g.selected = 0
+        self.press(pygame.K_RETURN)
+        self.assertTrue(g.started)
+        g.selected = 0
+        with patch.object(g.match, "gather") as gather:
+            self.press(pygame.K_g)
+            self.click((1400, 1040))
+            gather.assert_not_called()
+        self.assertFalse(hasattr(g, "gather_button"))
+        self.press(pygame.K_f)
+        self.assertEqual(g.split_target, -1)
+        g.split_target = next(iter(g.match.lands[0].neighbors))
+        self.press(pygame.K_2)
+        self.assertEqual(g.map_mode, "行政")
+        g.close_split()
+        self.press(pygame.K_j)
+        self.assertTrue(g.joint_mode)
+        self.press(pygame.K_RETURN)
+        self.assertEqual(g.match.side, 1)
+        self.press(pygame.K_RETURN, pygame.KMOD_SHIFT)
+        self.assertNotEqual(g.match.side, 1)
+
+    def test_spectator_shortcuts(self):
+        g = self.game
+        g.spectating = True
+        self.start_match()
+        self.press(pygame.K_v)
+        self.assertEqual(g.watch_speed, 2)
+        self.press(pygame.K_t)
+        self.assertTrue(g.technology_open)
+
+    def test_right_drag_tracks_zoom_and_release_without_selecting(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        g.zoom_map(view.center, 5)
+        g.present_frame(0)
+        before = g.camera.copy()
+        x, y = view.center
+        g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=(x, y)))
+        g.handle_event(pygame.event.Event(pygame.MOUSEMOTION, buttons=(0, 0, 1), pos=(x-90, y-45)))
+        self.assertEqual(g.camera.x, before.x + round(90 * before.w / view.w))
+        g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONUP, button=3, pos=(x-180, y-90)))
+        self.assertEqual(g.camera.y, before.y + round(90 * before.h / view.h))
+        self.assertIsNone(g.map_drag)
+        self.assertIsNone(g.selected)
+        with patch.object(g, "draw_map", side_effect=AssertionError("unexpected full redraw")):
+            g.present_frame(10)
+        g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_0))
+        self.assertEqual(g.camera.size, view.size)
+        self.assertTrue(g.match.bounds.contains(g.camera))
+
+    def test_drag_stops_on_focus_loss_and_pause(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        press = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=view.center)
+        g.handle_event(press)
+        self.assertIsNotNone(g.map_drag)
+        g.handle_event(pygame.event.Event(pygame.WINDOWFOCUSLOST))
+        self.assertIsNone(g.map_drag)
+        g.handle_event(press)
+        g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+        self.assertIsNone(g.map_drag)
+        g.handle_event(press)
+        self.assertIsNone(g.map_drag)
+        self.assertIsNotNone(g.paused_at)
+
     def test_wheel_zoom_keeps_the_cursor_on_its_territory_and_resizes_minimap_viewport(self):
         self.start_match()
         game = self.game
@@ -662,8 +880,8 @@ class CFWorldTests(unittest.TestCase):
                 self.assertTrue(all(x <= y for x, y in zip(river.flow, downstream.flow)))
         self.click(g.map_modes["地形"].center)
         g.draw_map()
-        self.click(g.mineral_toggle.center)
-        self.assertTrue(g.hide_terrain_minerals)
+        self.press(pygame.K_m)
+        self.assertFalse(hasattr(g, "mineral_toggle"))
         g.draw_map()
         cache = g.map_cache
         m.round += 1
@@ -764,6 +982,20 @@ class CFWorldTests(unittest.TestCase):
         g.draw_map()
         self.assertEqual(g.terrain_surface.get_at(g.terrain_point(g.match.lands[0].center))[:3], self.world["WHITE"])
         self.assertIsNone(g.selected)
+
+    def test_terrain_has_no_minerals_in_play_or_watch(self):
+        self.start_match()
+        g = self.game
+        g.map_mode = "地形"
+        index = next(i for i, land in enumerate(g.match.lands) if land.minerals)
+        with patch.dict(g.draw_map.__globals__, mineral_cluster=lambda *a: self.fail("矿物图标")):
+            for watch in (False, True):
+                g.spectating = watch
+                g.map_cache_key = None
+                g.hover_land = index
+                with patch.object(g, "label", wraps=g.label) as label:
+                    g.draw_map()
+                    self.assertFalse(any("矿物" in c.args[0] for c in label.call_args_list))
 
     def test_elevation_bands_follow_coast_and_survive_capture(self):
         self.start_match()
@@ -1150,6 +1382,63 @@ class CFWorldTests(unittest.TestCase):
             g.draw_map()
             self.assertIsNot(g.map_cache, before)
 
+    def test_land_index_matches_polygon_scan_after_zoom(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        for step in (-2, 3, 9):
+            g.zoom_map(view.center, step - g.zoom_step)
+            for x in range(0, view.w, 113):
+                for y in range(view.top, view.bottom, 91):
+                    u, v = g.map_view_fraction((x, y))
+                    point = g.camera.x + u * g.camera.w, g.camera.y + v * g.camera.h
+                    expected = next((i for i, land in enumerate(g.match.lands)
+                                     if land.bounds.collidepoint(point)
+                                     and self.world["contains"](land.polygon, point)), None)
+                    self.assertEqual(g.land_at((x, y)), expected)
+
+    def test_minimap_overlay_reused_and_invalidated(self):
+        self.start_match()
+        g = self.game
+        for mode in ("地形", "盛行风"):
+            g.map_mode = mode
+            g.draw_map()
+            cached = g.minimap_overlay
+            g.zoom_map(self.world["MAP_VIEW"].center, 1)
+            g.draw_minimap()
+            self.assertIs(g.minimap_overlay, cached)
+            pixels = pygame.image.tostring(g.screen.subsurface(g.minimap_rect), "RGB")
+            g.minimap_overlay = None
+            g.draw_minimap()
+            self.assertEqual(pixels, pygame.image.tostring(g.screen.subsurface(g.minimap_rect), "RGB"))
+            g.match.round += 1
+            g.draw_minimap()
+            self.assertNotEqual(g.minimap_overlay[0][1], cached[0][1])
+
+    def test_loading_fade_draws_map_once_and_releases_frame(self):
+        self.start_match()
+        g = self.game
+        g.loading_progress = 100
+        g.fade_start = g.loading_start + 2000
+        with patch.object(g, "draw_map", wraps=g.draw_map) as draw:
+            for elapsed in (0, 80, 160, 240):
+                g.draw_loading(g.fade_start + elapsed)
+            draw.assert_called_once()
+        g.advance_loading(g.fade_start + 300)
+        self.assertIsNone(g.loading_map)
+
+    def test_return_to_menu_clears_pending_map_input(self):
+        self.start_match()
+        g = self.game
+        g.map_mode = "人口"
+        g.zoom_map(self.world["MAP_VIEW"].center, 1)
+        g.hover_land = 0
+        g.hover_dirty = True
+        g.return_to_menu()
+        self.assertIsNone(g.zoom_deadline)
+        self.assertIsNone(g.hover_land)
+        self.assertFalse(g.camera_dirty or g.hover_dirty or g.zoom_changed)
+
     def test_idle_menu_waits_for_input_until_next_radar_frame(self):
         g = self.game
         with patch.object(g, "start_background_music"), patch.object(g, "save_nickname"), \
@@ -1160,6 +1449,37 @@ class CFWorldTests(unittest.TestCase):
             g.run()
             wait.assert_called_once_with(33)
             flip.assert_called_once()
+
+    def test_administrative_labels_match_in_play_and_watch(self):
+        self.start_match()
+        g = self.game
+        g.map_mode = "行政"
+        g.match.start(0)
+        g.refresh_map_surfaces()
+        land = next(l for l in g.match.lands if l.owner)
+        area = land.bounds.clip(g.match.bounds)
+        base = g.terrain_surface.subsurface(area.move(-g.match.bounds.x, -g.match.bounds.y))
+        frames = []
+        for g.spectating in (False, True):
+            rendered = g.render_map_area(area, area.size, 1, 1)
+            frames.append(pygame.image.tostring(rendered, "RGB"))
+        self.assertTrue(frames[0] != pygame.image.tostring(base, "RGB"))
+        self.assertTrue(frames[0] == frames[1])
+
+    def test_administrative_layers_do_not_overlap(self):
+        for side in (20, 24, 38, 76):
+            image = self.game.admin_label(side, 1, 123456, (0,), ("矿井", "电厂"), True)
+            stroke = max(1, side // 38)
+            inner = side - 2 * (stroke + 1)
+            top = stroke + 1 + max(6, inner // 3)
+            bottom = side - stroke - 1 - inner // 3
+            mask = pygame.mask.from_surface(image, 0)
+            for y in (top, bottom - 1):
+                self.assertFalse(any(mask.get_at((x, y)) for x in range(stroke, side - stroke)))
+            for start, end in ((0, stroke), (stroke + 1, top), (top + 1, bottom - 1),
+                               (bottom, side - stroke - 1)):
+                self.assertTrue(any(mask.get_at((x, y)) for y in range(start, end)
+                                    for x in range(stroke, side - stroke)))
 
     def test_overview_partial_update_matches_full_rebuild(self):
         g = self.game
@@ -1327,6 +1647,27 @@ class CFWorldTests(unittest.TestCase):
             g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
             check_transition()
 
+    def test_repeated_zoom_reuses_frames_within_memory_budget(self):
+        self.start_match()
+        g = self.game
+        center = self.world["MAP_VIEW"].center
+        g.present_frame(0)
+        for _ in range(6):
+            g.zoom_map(center, 1)
+            g.present_frame(0)
+        with patch.object(g, "render_map_area", wraps=g.render_map_area) as render:
+            for step in (-1, -1, -1, -1, -1, 1, 1, 1, 1, 1):
+                g.zoom_map(center, step)
+                g.present_frame(0)
+                used = sum(frame.get_pitch() * frame.get_height()
+                           for _, frame in g.zoom_cache.values())
+                self.assertLessEqual(used, self.world["ZOOM_CACHE_BYTES"])
+            render.assert_not_called()
+        with patch.object(g, "draw_zoom_level", wraps=g.draw_zoom_level) as badge:
+            g.set_camera((g.camera.x + 10, g.camera.y))
+            g.present_frame(0)
+            badge.assert_not_called()
+
     def test_zoom_cache_reuses_only_unchanged_frames(self):
         self.start_match()
         g = self.game
@@ -1402,7 +1743,7 @@ class CFWorldTests(unittest.TestCase):
             g.present_frame(1000)
             self.click(g.map_modes["人口"].center)
             g.present_frame(1000)
-            self.assertEqual(g.fade_at, 1010)
+            self.assertEqual(g.fade_at, 1000 + self.world["FRAME_MS"])
             g.present_frame(1150)
             cache = g.map_cache
             for tick in range(1160, 1240, 10):
@@ -1580,6 +1921,104 @@ class CFWorldTests(unittest.TestCase):
         before = stock.copy()
         match.begin_turn()
         self.assertEqual(stock, before)
+
+    def test_admin_hover_interrupts_reveal_and_drag_clears_details(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        with patch.object(pygame.time, "get_ticks", return_value=1000):
+            g.zoom_map(view.center, 5)
+            g.map_mode = "地形"
+            g.present_frame(1000)
+            g.map_mode = "行政"
+            g.scene_dirty = True
+            g.present_frame(1000)
+            self.assertIsNotNone(g.fade_from)
+            g.hover_land = next(i for i, land in enumerate(g.match.lands)
+                                if g.camera.collidepoint(land.center))
+            g.hover_dirty = True
+            g.present_frame(1050)
+            self.assertIsNone(g.fade_from)
+            self.assertIsNone(g.hover_backing)
+            self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                            pygame.image.tostring(g.screen, "RGB"))
+            g.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=view.center))
+            for dx in (12, 70, -30, 0):
+                g.handle_event(pygame.event.Event(pygame.MOUSEMOTION, buttons=(0, 0, 1),
+                                                  pos=(view.centerx + dx, view.centery)))
+                g.present_frame(1100)
+                self.assertIsNone(g.hover_backing)
+                pixels = pygame.image.tostring(g.display, "RGB")
+                g.present_scene()
+                self.assertTrue(pixels == pygame.image.tostring(g.display, "RGB"))
+
+    def test_direct_map_frame_is_preserved_when_starting_transition(self):
+        self.start_match()
+        g = self.game
+        g.window = pygame.Surface(g.display.get_size(), pygame.SRCALPHA)
+        g.present_frame(0)
+        g.hover_land = 0
+        g.hover_dirty = True
+        g.present_frame(10)
+        self.assertTrue(g.direct_map_frame)
+        expected = pygame.image.tostring(g.window, "RGB")
+        self.press(pygame.K_2)
+        g.present_frame(20)
+        self.assertFalse(g.direct_map_frame)
+        self.assertTrue(expected == pygame.image.tostring(g.transition_source, "RGB"))
+
+    def test_neutral_mineral_fast_path_matches_padded_label(self):
+        g = self.game
+        for side in (7, 14, 21, 36, 51, 72):
+            minerals = (0, 1, 2)
+            cluster = self.world["admin_minerals"](minerals, side, side)
+            reference = g.admin_label(side, 0, 0, minerals, (), False)
+            background = pygame.Surface((side, side))
+            background.fill((234, 225, 204))
+            expected = background.copy()
+            expected.blit(reference, (0, 0))
+            if cluster is not None:
+                background.blit(cluster, cluster.get_rect(center=(side // 2, side // 2)))
+            self.assertTrue(pygame.image.tostring(background, "RGB") ==
+                            pygame.image.tostring(expected, "RGB"))
+
+    def test_argb_window_is_opaque_after_admin_pan_and_hover(self):
+        self.start_match()
+        g = self.game
+        g.window = pygame.Surface(g.display.get_size(), pygame.SRCALPHA)
+        g.present_frame(0)
+        self.assertFalse(g.screen.get_masks()[3])
+        self.assertFalse(g.map_cache.get_masks()[3])
+        for index, dx in ((0, 0), (None, 35), (1, 0), (None, -35)):
+            g.window.fill((255, 0, 255, 0))
+            g.hover_land = index
+            g.hover_dirty = True
+            g.set_camera((g.camera.x + dx, g.camera.y))
+            g.present_frame(1000)
+            self.assertEqual(pygame.mask.from_surface(g.window, 254).count(),
+                             g.window.get_width() * g.window.get_height())
+            self.assertTrue(pygame.image.tostring(g.window, "RGB") ==
+                            pygame.image.tostring(g.screen, "RGB"))
+
+    def test_admin_hover_and_pan_replace_all_previous_viewport_pixels(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        g.zoom_map(view.center, 4)
+        g.present_frame(0)
+        visible = [i for i, land in enumerate(g.match.lands) if g.camera.collidepoint(land.center)]
+        for index, dx in ((visible[0], 0), (visible[-1], 0), (None, 0),
+                          (visible[1], 0), (None, 24), (None, -24)):
+            g.map_screen.fill((255, 0, 255))
+            g.display.fill((0, 255, 0), view)
+            g.hover_land = index
+            g.hover_dirty = True
+            if dx:
+                g.set_camera((g.camera.x + dx, g.camera.y))
+            g.present_frame(1000)
+            actual = pygame.image.tostring(g.display.subsurface(view), "RGB")
+            g.present_scene()
+            self.assertTrue(actual == pygame.image.tostring(g.map_screen, "RGB"))
 
     def test_hover_refresh_matches_full_map_without_repainting_terrain(self):
         self.start_match()
