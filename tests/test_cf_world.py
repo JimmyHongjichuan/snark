@@ -516,6 +516,33 @@ class CFWorldTests(unittest.TestCase):
         m.begin_turn()
         self.assertEqual(m.reserves[1], 0)
 
+    def test_population_labels_use_exact_counts_at_every_zoom(self):
+        self.start_match()
+        g = self.game
+        self.click(g.map_modes["人口"].center)
+        g.draw_map()
+        view = self.world["MAP_VIEW"]
+        digits = self.world["population_digits"]
+        for step in range(self.world["MIN_ZOOM_STEP"], self.world["MAX_ZOOM_STEP"] + 1):
+            g.zoom_map(view.center, step - g.zoom_step)
+            visible = [land for land in g.match.lands if g.camera.collidepoint(land.center)]
+            rects = []
+
+            def check(font, count, color, width):
+                land = visible[len(rects)]
+                self.assertEqual(count, land.population)
+                image = digits(font, count, color, width)
+                x, y = land.center
+                rect = image.get_rect(center=(round((x-g.camera.x)*view.w/g.camera.w),
+                                              round((y-g.camera.y)*view.h/g.camera.h)))
+                self.assertEqual(rect.collidelist(rects), -1)
+                rects.append(rect)
+                return image
+
+            with patch.dict(g.draw_population_labels.__globals__, population_digits=check):
+                g.draw_population_labels()
+            self.assertEqual(len(rects), len(visible))
+
     def test_population_balance_once_per_month_and_map(self):
         self.start_match()
         g = self.game
@@ -635,14 +662,28 @@ class CFWorldTests(unittest.TestCase):
         self.click(g.climate_centers[5])
         g.present_scene()
         self.assertEqual((g.climate_month, g.climate_index), (7, 5))
+        self.click(g.climate_centers[8])
+        with patch.dict(g.draw_climate.__globals__, draw_rivers=lambda *args: self.fail("redrew rivers")):
+            g.present_scene()
+        cached = pygame.image.tostring(g.screen, "RGB")
+        g.climate_layers.clear()
+        g.present_scene()
+        self.assertTrue(cached == pygame.image.tostring(g.screen, "RGB"))
         data = g.match.climate_normals()
         self.assertEqual(len(data), 1000)
         self.assertTrue(all(len(row) == 12 and min(v.rain for v in row) >= 0 for row in data))
         self.click(g.climate_today.center)
+        g.present_scene()
         self.assertEqual(g.climate_month, 1)
         self.click(g.technology_back_button.center)
-        self.assertFalse(g.climate_open)
         self.assertEqual((g.selected, g.map_mode, g.match.round, g.camera), (0, "地形", 1, camera))
+        self.assertFalse(g.climate_open)
+        self.click(g.climate_button.center)
+        with patch.dict(g.draw_climate.__globals__, draw_rivers=lambda *args: self.fail("redrew cached month")):
+            g.present_scene()
+        g.return_to_menu()
+        self.assertFalse(g.climate_layers)
+        self.assertFalse(g.map_bases)
 
     def test_world_calendar_and_wind_belts(self):
         m = self.world["Match"]()
@@ -1111,10 +1152,66 @@ class CFWorldTests(unittest.TestCase):
         g.present_scene()
         self.assertEqual(pixels, pygame.image.tostring(g.screen, "RGB"))
 
+    def test_technology_entry_and_tab_slides(self):
+        self.start_match()
+        g = self.game
+        g.present_frame(0)
+
+        def check_slide(button, direction):
+            previous = g.display.copy()
+            self.click(button.center)
+            g.present_frame(pygame.time.get_ticks())
+            self.assertEqual(g.tech_slide, direction)
+            start = g.fade_start_ms
+            g.present_frame(start + g.fade_duration // 2)
+            expected = previous.copy()
+            if direction == "up":
+                expected.blit(g.screen, (0, 540))
+                rect = expected.get_rect()
+            else:
+                rect = pygame.Rect(0, 202, 1920, 878)
+                offset = -960 if direction == "left" else 960
+                expected.blit(previous, (offset, 202), rect)
+                expected.blit(g.screen, (-offset, 202), rect)
+            self.assertTrue(pygame.image.tostring(expected.subsurface(rect), "RGB") ==
+                            pygame.image.tostring(g.display.subsurface(rect), "RGB"))
+            g.present_frame(start + g.fade_duration)
+            self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                            pygame.image.tostring(g.screen, "RGB"))
+
+        check_slide(g.technology_button, "up")
+        for index in (1, 2, 3, 0):
+            check_slide(g.technology_tabs[index][0], "right" if index == 0 else "left")
+
+    def test_burst_preserves_click_order_and_skips_superseded_motion(self):
+        g = self.game
+        motions = [pygame.event.Event(pygame.MOUSEMOTION, pos=(i, 60), buttons=(0, 0, 0))
+                   for i in range(1000)]
+        click = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=g.watch_button.center)
+        with patch.object(g, "handle_event", wraps=g.handle_event) as handle:
+            g.handle_pending_events(motions[:500] + [click] + motions[500:])
+        self.assertEqual([call.args[0] for call in handle.call_args_list],
+                         [motions[499], click, motions[-1]])
+        self.assertTrue(g.spectating)
+
+    def test_late_transition_recovery_finishes_on_target(self):
+        g = self.game
+        g.present_frame(0)
+        self.click(g.watch_button.center)
+        g.present_frame(0)
+        start = g.fade_start_ms
+        g.recover_late_transition(start + 20)
+        self.assertEqual(start, g.fade_start_ms)
+        g.recover_late_transition(start + 90)
+        g.present_frame(start + 140)
+        self.assertIsNone(g.fade_at)
+        self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                        pygame.image.tostring(g.screen, "RGB"))
+
     def test_rapid_navigation_blends_from_visible_frame_and_finishes_exactly(self):
         self.start_match()
         g = self.game
-        pixels = lambda: pygame.image.tostring(g.screen, "RGB")
+        pixels = lambda: pygame.image.tostring(g.display, "RGB")
         with patch.object(pygame.time, "get_ticks", return_value=1000) as clock:
             g.present_frame(1000)
             original = pixels()
@@ -1126,27 +1223,116 @@ class CFWorldTests(unittest.TestCase):
                 g.present_frame(1095)
             halfway = pixels()
             self.assertNotEqual(original, halfway)
-            self.assertNotEqual(halfway, pygame.image.tostring(g.fade_to, "RGB"))
+            self.assertNotEqual(halfway, pygame.image.tostring(g.screen, "RGB"))
             self.click(g.technology_tabs[1][0].center)
             g.present_frame(1095)
             self.assertEqual(halfway, pixels())
-            target = pygame.image.tostring(g.fade_to, "RGB")
+            target = pygame.image.tostring(g.screen, "RGB")
             g.present_frame(1400)
             self.assertEqual(target, pixels())
             self.assertIsNone(g.fade_at)
             self.assertIsNone(g.fade_from)
-            self.assertIsNone(g.fade_to)
+            self.assertIsNone(g.fade_start_ms)
+
+    def test_climate_month_interrupts_fade_without_blank_frame(self):
+        self.start_match()
+        g = self.game
+        with patch.object(pygame.time, "get_ticks", return_value=1000) as clock:
+            g.present_frame(1000)
+            self.click(g.climate_button.center)
+            g.present_frame(1000)
+            for month in (7, 12, 1):
+                clock.return_value += 80
+                g.present_frame(clock.return_value)
+                previous = pygame.image.tostring(g.display, "RGB")
+                self.click(g.climate_months[month - 1].center)
+                g.present_frame(clock.return_value)
+                self.assertTrue(previous == pygame.image.tostring(g.display, "RGB"))
+                self.assertIsNotNone(g.fade_at)
+            g.present_frame(clock.return_value + g.fade_duration)
+            self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                            pygame.image.tostring(g.screen, "RGB"))
+
+    def test_menu_selection_pause_and_all_map_modes_transition(self):
+        g = self.game
+
+        def check_transition():
+            before = pygame.image.tostring(g.display, "RGB")
+            g.present_frame(pygame.time.get_ticks())
+            self.assertIsNotNone(g.fade_at)
+            self.assertTrue(before == pygame.image.tostring(g.display, "RGB"))
+            start = g.fade_start_ms
+            target = pygame.image.tostring(g.screen, "RGB")
+            g.present_frame(start + g.fade_duration // 2)
+            middle = pygame.image.tostring(g.display, "RGB")
+            self.assertTrue(middle != before and middle != target)
+            g.present_frame(start + g.fade_duration)
+            self.assertTrue(target == pygame.image.tostring(g.display, "RGB"))
+
+        g.present_frame(0)
+        for button in (g.watch_button, g.skirmish_button, g.more_enemies_button):
+            self.click(button.center)
+            check_transition()
+        self.start_match()
+        g.present_frame(pygame.time.get_ticks())
+        for mode in ("人口", "盛行风", "地形", "行政"):
+            self.click(g.map_modes[mode].center)
+            check_transition()
+        self.click(next((x, y) for y in range(200, 900, 50) for x in range(100, 1500, 50)
+                        if g.land_at((x, y)) is not None))
+        check_transition()
+        for _ in range(2):
+            g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE))
+            check_transition()
+
+    def test_population_zoom_interrupts_reveal_and_settles_at_native_scale(self):
+        self.start_match()
+        g = self.game
+        view = self.world["MAP_VIEW"]
+        with patch.object(pygame.time, "get_ticks", return_value=1000) as clock:
+            g.present_frame(1000)
+            self.click(g.map_modes["人口"].center)
+            g.present_frame(1000)
+            self.assertEqual(g.fade_at, 1010)
+            g.present_frame(1150)
+            cache = g.map_cache
+            for tick in range(1160, 1240, 10):
+                clock.return_value = tick
+                g.handle_event(pygame.event.Event(pygame.MOUSEWHEEL, y=1, pos=view.center))
+                g.present_frame(tick)
+                self.assertIsNone(g.fade_at)
+                self.assertIs(g.map_cache, cache)
+                self.assertTrue(pygame.image.tostring(g.display, "RGB") ==
+                                pygame.image.tostring(g.screen, "RGB"))
+            g.present_frame(g.zoom_deadline)
+            self.assertIsNone(g.zoom_deadline)
+            self.assertEqual(g.camera.size, g.map_cache_key[0])
+            pixels = pygame.image.tostring(g.display, "RGB")
+            g.present_scene()
+            self.assertTrue(pixels == pygame.image.tostring(g.display, "RGB"))
 
     def test_map_mode_fades_but_camera_motion_does_not(self):
         self.start_match()
         g = self.game
         g.present_frame(0)
+        view = self.world["MAP_VIEW"]
+        def map_pixels(surface):
+            return pygame.image.tostring(surface.subsurface(view), "RGB")
+
+        original = map_pixels(g.display)
         self.click(g.map_modes["地形"].center)
         g.present_frame(1)
         self.assertIsNotNone(g.fade_at)
+        target = map_pixels(g.screen)
+        g.present_frame(g.fade_start_ms + g.fade_duration // 2)
+        middle = map_pixels(g.display)
+        self.assertTrue(middle != original and middle != target)
         g.present_frame(g.fade_start_ms + g.fade_duration)
+        self.assertTrue(map_pixels(g.display) == target)
         g.zoom_map(self.world["MAP_VIEW"].center, 1)
-        g.present_frame(pygame.time.get_ticks())
+        with patch.object(g, "draw_map", side_effect=AssertionError("zoom redrew the HUD")):
+            g.present_frame(pygame.time.get_ticks())
+        self.assertEqual(g.camera.size, g.map_cache_key[0])
         self.assertIsNone(g.fade_at)
 
     def test_idle_ticks_do_not_count_as_frames(self):
@@ -1285,6 +1471,18 @@ class CFWorldTests(unittest.TestCase):
         before = stock.copy()
         match.begin_turn()
         self.assertEqual(stock, before)
+
+    def test_hover_refresh_matches_full_map_without_repainting_terrain(self):
+        self.start_match()
+        g = self.game
+        g.present_frame(0)
+        for x, y in [(200, 350), (700, 400), (900, 600), (600, 125)]:
+            g.handle_event(pygame.event.Event(pygame.MOUSEMOTION, pos=(x, y), buttons=(0, 0, 0)))
+            with patch.object(g, "draw_map", side_effect=AssertionError("full map redraw")):
+                g.present_frame(pygame.time.get_ticks())
+            pixels = pygame.image.tostring(g.display, "RGB")
+            g.present_scene()
+            self.assertTrue(pixels == pygame.image.tostring(g.display, "RGB"))
 
     def test_hover_shows_land_details_without_changing_selection(self):
         self.start_match()
